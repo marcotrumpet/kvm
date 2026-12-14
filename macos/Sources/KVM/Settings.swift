@@ -3,8 +3,66 @@ import ApplicationServices
 import CryptoKit
 import ServiceManagement
 
+/// A paired computer and how this Mac switches to it. The first one keeps the settings of
+/// the single-peer versions (migrated by `Settings.peers`).
+struct PeerConfig: Codable, Equatable, Identifiable {
+    var id: String
+    /// Its name as it last said, for showing it while it isn't connected.
+    var name: String?
+    /// The shortcut that switches to it (nil: none; control it from its screen viewer).
+    var hotkey: Hotkey?
+    /// Switch by pushing the pointer past `edgePlacement`.
+    var edgeEnabled = false
+    var edgePlacement = Edge.right
+    /// Where along that side its desktop starts (see `Settings.edgeOffset`; nil: centered).
+    var edgeOffset: Double?
+    /// Its displays as it last said (JSON display list).
+    var displays: Data?
+    /// Its MAC address as it last told us, for Wake-on-LAN.
+    var wakeAddress: Data?
+
+    /// The side to move the pointer across, if that's on.
+    var edgeSide: Edge? { edgeEnabled ? edgePlacement : nil }
+
+    var peerDisplays: [DisplayInfo] {
+        get { displays.map(Displays.decode) ?? [] }
+        set { displays = Displays.encode(newValue) }
+    }
+}
+
 enum Settings {
     private static let defaults = UserDefaults.standard
+
+    /// Paired computers, in the order they were paired. Main thread only.
+    static var peers: [PeerConfig] {
+        get {
+            if let data = defaults.data(forKey: "peers"),
+               let peers = try? JSONDecoder().decode([PeerConfig].self, from: data) {
+                return peers
+            }
+            // Single-peer versions: carry their pairing and switching settings over.
+            guard let id = peerID else { return [] }
+            let migrated = [PeerConfig(id: id, hotkey: hotkey, edgeEnabled: edgeEnabled, edgePlacement: edgePlacement,
+                                       edgeOffset: edgeOffset, displays: defaults.data(forKey: "peerDisplays"),
+                                       wakeAddress: peerWakeAddress)]
+            self.peers = migrated
+            return migrated
+        }
+        set {
+            defaults.set(try? JSONEncoder().encode(newValue), forKey: "peers")
+            // Kept for a downgrade to a single-peer version: the first computer.
+            peerID = newValue.first?.id
+        }
+    }
+
+    /// Changes the stored settings of one paired computer, if it is still paired.
+    static func updatePeer(_ id: String, _ change: (inout PeerConfig) -> Void) {
+        var all = peers
+        guard let i = all.firstIndex(where: { $0.id == id }) else { return }
+        let before = all[i]
+        change(&all[i])
+        if all[i] != before { peers = all }
+    }
 
     static var peerID: String? {
         get { defaults.string(forKey: "peerID") }
@@ -290,5 +348,25 @@ enum Permissions {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
             NSWorkspace.shared.open(url)
         }
+    }
+}
+
+extension Edge: Codable {}
+
+extension Hotkey: Codable {
+    private enum CodingKeys: String, CodingKey { case keyCode, modifiers, label }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(keyCode: try c.decode(UInt16.self, forKey: .keyCode),
+                  modifiers: CGEventFlags(rawValue: try c.decode(UInt64.self, forKey: .modifiers)),
+                  label: try c.decode(String.self, forKey: .label))
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(keyCode, forKey: .keyCode)
+        try c.encode(modifiers.rawValue, forKey: .modifiers)
+        try c.encode(label, forKey: .label)
     }
 }

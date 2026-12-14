@@ -43,11 +43,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         awdl.follow(controller.state)
         pairing = Pairing(controller: controller, remotes: remotes)
 
-        if let peer = Settings.peerID, !controller.setPeer(peer) {
-            Settings.peerID = nil
-        }
         startCaptureWhenPermitted()
-        if Settings.peerID == nil || !controller.state.tapRunning {
+        if controller.state.links.isEmpty || !controller.state.tapRunning {
             showSettings()
         }
     }
@@ -103,8 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         awdl.stop()
         remotes?.stop()
-        controller?.returnToLocal(notifyPeer: true)
-        controller?.core.clearPeer()
+        controller?.shutdown()
     }
 
     /// The event tap can only be created once permissions are granted; retry until then.
@@ -127,13 +123,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if settingsWindow == nil {
             let view = SettingsView(
                 myID: controller.core.id,
+                controller: controller,
                 state: controller.state,
                 pairing: pairing,
                 remotes: remotes.state,
-                saveHotkey: { [unowned self] hotkey in
-                    Settings.hotkey = hotkey
-                    controller.capture.setHotkey(hotkey)
-                },
                 setPauseAwdl: { [unowned self] on in
                     awdl.setEnabled(on, connected: controller.state.connected)
                 },
@@ -145,7 +138,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         return "\(error)"
                     }
                 },
-                edgeChanged: { [unowned self] in controller.updateEdge() },
                 setSendMicrophone: { [unowned self] on in
                     Settings.sendMicrophone = on
                     controller.updateMicrophone()

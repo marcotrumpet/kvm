@@ -200,10 +200,18 @@ pub unsafe extern "C" fn kvm_node_dial_peer(
     true
 }
 
-/// A second handle on `node` for the link to remote controls (`kvm_node_set_remotes`). Every
-/// per-link function works on it; free it with `kvm_node_free` before freeing `node`.
+/// A second handle on `node` for the link to remote controls (`kvm_node_set_remotes`). Same
+/// as [`kvm_node_secondary`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kvm_node_remotes(node: *const KvmNode) -> *mut KvmNode {
+    unsafe { kvm_node_secondary(node) }
+}
+
+/// Another handle on `node` with a link of its own: for another paired computer
+/// (`kvm_node_set_peer`, links to different peers run side by side) or for remote controls.
+/// Every per-link function works on it; free it with `kvm_node_free` before freeing `node`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kvm_node_secondary(node: *const KvmNode) -> *mut KvmNode {
     let node = unsafe { &*node };
     Box::into_raw(Box::new(KvmNode {
         rt: node.rt.clone(),

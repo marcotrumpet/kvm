@@ -89,6 +89,9 @@ bool kvm_node_dial_peer(const KvmNode *node, const char *peer, KvmEventCallback 
 // A second handle on node for the remote-control link; every per-link function works on it.
 // Free it (kvm_node_free) before node.
 KvmNode *kvm_node_remotes(const KvmNode *node);
+// Another handle on node with a link of its own, e.g. for a second paired computer
+// (kvm_node_set_peer; links to different peers run side by side). Free it before node.
+KvmNode *kvm_node_secondary(const KvmNode *node);
 // On a kvm_node_remotes handle: accept these ids, one session at a time. count 0 stops.
 bool kvm_node_set_remotes(const KvmNode *node, const char *const *ids, size_t count,
                           KvmEventCallback callback, void *ctx);

@@ -21,7 +21,8 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSWindowDelegate {
             .receive(on: RunLoop.main)
             .sink { [weak self] in self?.updateIcon() }
             .store(in: &subscriptions)
-        // Files dropped onto the menu bar icon are sent to the peer. The status item's
+        // Files dropped onto the menu bar icon are sent to the peer (the one controlled,
+        // else the first connected). The status item's
         // window forwards drag events to its delegate.
         item.button?.window?.registerForDraggedTypes([.fileURL])
         item.button?.window?.delegate = self
@@ -30,9 +31,9 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSWindowDelegate {
 
     private func updateIcon() {
         let s = controller.state
-        let active = s.mode != .local || s.sharingScreen
+        let active = s.mode != .local || s.links.contains { $0.state.sharingScreen }
         item.button?.image = active ? StatusMenu.activeIcon : StatusMenu.idleIcon
-        item.button?.appearsDisabled = !s.connected || s.stalled
+        item.button?.appearsDisabled = !s.links.contains { $0.state.connected && !$0.state.stalled }
     }
 
     private static let idleIcon = icon(active: false)
@@ -80,22 +81,10 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSWindowDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let s = controller.state
-        let peer = s.peerName ?? "peer"
 
-        let status: String
-        if Settings.peerID == nil {
-            status = "Not paired"
-        } else if !s.connected {
-            status = "Connecting…"
-        } else if s.stalled {
-            status = "\(peer): connection stalled"
-        } else {
-            var parts = ["Connected to \(peer)"]
-            if let direct = s.direct { parts.append(direct ? "direct" : "relayed") }
-            if let ms = s.latencyMs { parts.append(String(format: "%.0f ms", ms)) }
-            status = parts.joined(separator: " · ")
+        if s.links.isEmpty {
+            menu.addItem(withTitle: "Not paired", action: nil, keyEquivalent: "").isEnabled = false
         }
-        menu.addItem(withTitle: status, action: nil, keyEquivalent: "").isEnabled = false
         if awdl.requested, Awdl.isUp == false {
             menu.addItem(withTitle: "AirDrop paused to reduce lag", action: nil, keyEquivalent: "").isEnabled = false
         }
@@ -111,54 +100,15 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSWindowDelegate {
             item.target = self
             menu.addItem(item)
         }
-        menu.addItem(.separator())
+        if case .controlling = s.mode {
+            let back = NSMenuItem(title: "Return to this Mac", action: #selector(returnHere), keyEquivalent: "")
+            back.target = self
+            menu.addItem(back)
+        }
 
-        let hotkey = Settings.hotkey.display
-        let toggle: NSMenuItem
-        switch s.mode {
-        case .local:
-            toggle = NSMenuItem(title: "Control \(peer)   \(hotkey)", action: #selector(toggleControl), keyEquivalent: "")
-            toggle.isEnabled = s.connected && !s.stalled
-        case .controllingPeer:
-            toggle = NSMenuItem(title: "Return to this Mac   \(hotkey)", action: #selector(toggleControl), keyEquivalent: "")
-        case .controlledByPeer:
-            toggle = NSMenuItem(title: "Controlled by \(peer)", action: nil, keyEquivalent: "")
-            toggle.isEnabled = false
-        }
-        toggle.target = self
-        menu.addItem(toggle)
-
-        let view = s.viewingPeer
-            ? NSMenuItem(title: "Close \(peer)'s Screen", action: #selector(toggleViewing), keyEquivalent: "")
-            : NSMenuItem(title: "View \(peer)'s Screen", action: #selector(toggleViewing), keyEquivalent: "")
-        view.target = self
-        view.isEnabled = s.connected || s.viewingPeer
-        menu.addItem(view)
-        let sendFiles = NSMenuItem(title: "Send Files to \(peer)…", action: #selector(chooseFiles), keyEquivalent: "")
-        sendFiles.target = self
-        sendFiles.isEnabled = s.connected
-        menu.addItem(sendFiles)
-        let files = controller.files
-        for p in files.sending.values {
-            menu.addItem(withTitle: "Sending \(p.name)… \(p.percent)%", action: nil, keyEquivalent: "").isEnabled = false
-        }
-        for p in files.receiving.values {
-            menu.addItem(withTitle: "Receiving \(p.name)… \(p.percent)%", action: nil, keyEquivalent: "").isEnabled = false
-        }
-        if let problem = files.problem {
-            let item = NSMenuItem(title: "⚠︎ \(problem)", action: #selector(clearFileProblem), keyEquivalent: "")
-            item.target = self
-            menu.addItem(item)
-        }
-        if !files.recent.isEmpty {
-            let reveal = NSMenuItem(title: "Show Received Files", action: #selector(revealReceived), keyEquivalent: "")
-            reveal.target = self
-            menu.addItem(reveal)
-        }
-        if s.sharingScreen {
-            let sharing = NSMenuItem(title: "Stop Sharing This Screen with \(peer)", action: #selector(stopSharing), keyEquivalent: "")
-            sharing.target = self
-            menu.addItem(sharing)
+        for link in s.links {
+            menu.addItem(.separator())
+            addItems(for: link, to: menu)
         }
         menu.addItem(.separator())
 
@@ -174,43 +124,139 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSWindowDelegate {
         menu.addItem(withTitle: "Quit KVM", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     }
 
+    /// One paired computer: its status and what can be done with it.
+    private func addItems(for link: PeerLink, to menu: NSMenu) {
+        let s = link.state
+        let peer = link.name
+        let mode = controller.state.mode
+
+        let status: String
+        if !s.connected {
+            status = "\(peer): connecting…"
+        } else if s.stalled {
+            status = "\(peer): connection stalled"
+        } else {
+            var parts = ["Connected to \(peer)"]
+            if let direct = s.direct { parts.append(direct ? "direct" : "relayed") }
+            if let ms = s.latencyMs { parts.append(String(format: "%.0f ms", ms)) }
+            status = parts.joined(separator: " · ")
+        }
+        menu.addItem(withTitle: status, action: nil, keyEquivalent: "").isEnabled = false
+
+        let hotkey = link.state.config.hotkey.map { "   \($0.display)" } ?? ""
+        let toggle: NSMenuItem
+        switch mode {
+        case .controlling(link.id):
+            toggle = NSMenuItem(title: "Return to this Mac\(hotkey)", action: #selector(toggleControl(_:)), keyEquivalent: "")
+            toggle.state = .on
+        case .controlledBy(link.id):
+            toggle = NSMenuItem(title: "Controlled by \(peer)", action: nil, keyEquivalent: "")
+            toggle.isEnabled = false
+        case .controlledBy:
+            toggle = NSMenuItem(title: "Control \(peer)\(hotkey)", action: nil, keyEquivalent: "")
+            toggle.isEnabled = false
+        case .local, .controlling:
+            toggle = NSMenuItem(title: "Control \(peer)\(hotkey)", action: #selector(toggleControl(_:)), keyEquivalent: "")
+            toggle.isEnabled = s.connected && !s.stalled
+        }
+        toggle.target = self
+        toggle.representedObject = link.id
+        menu.addItem(toggle)
+
+        let view = s.viewingPeer
+            ? NSMenuItem(title: "Close \(peer)'s Screen", action: #selector(toggleViewing(_:)), keyEquivalent: "")
+            : NSMenuItem(title: "View \(peer)'s Screen", action: #selector(toggleViewing(_:)), keyEquivalent: "")
+        view.target = self
+        view.representedObject = link.id
+        view.isEnabled = s.connected || s.viewingPeer
+        menu.addItem(view)
+        let sendFiles = NSMenuItem(title: "Send Files to \(peer)…", action: #selector(chooseFiles(_:)), keyEquivalent: "")
+        sendFiles.target = self
+        sendFiles.representedObject = link.id
+        sendFiles.isEnabled = s.connected
+        menu.addItem(sendFiles)
+        let files = link.files
+        for p in files.sending.values {
+            menu.addItem(withTitle: "Sending \(p.name)… \(p.percent)%", action: nil, keyEquivalent: "").isEnabled = false
+        }
+        for p in files.receiving.values {
+            menu.addItem(withTitle: "Receiving \(p.name)… \(p.percent)%", action: nil, keyEquivalent: "").isEnabled = false
+        }
+        if let problem = files.problem {
+            let item = NSMenuItem(title: "⚠︎ \(problem)", action: #selector(clearFileProblem(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = link.id
+            menu.addItem(item)
+        }
+        if !files.recent.isEmpty {
+            let reveal = NSMenuItem(title: "Show Files from \(peer)", action: #selector(revealReceived(_:)), keyEquivalent: "")
+            reveal.target = self
+            reveal.representedObject = link.id
+            menu.addItem(reveal)
+        }
+        if s.sharingScreen {
+            let sharing = NSMenuItem(title: "Stop Sharing This Screen with \(peer)", action: #selector(stopSharing(_:)), keyEquivalent: "")
+            sharing.target = self
+            sharing.representedObject = link.id
+            menu.addItem(sharing)
+        }
+    }
+
+    private func link(of item: NSMenuItem) -> PeerLink? {
+        (item.representedObject as? String).flatMap(controller.link)
+    }
+
+    /// Where dropped files go: the computer being controlled, else the first connected one.
+    private var dropTarget: PeerLink? {
+        if case .controlling(let id) = controller.state.mode, let link = controller.link(id) { return link }
+        return controller.state.links.first { $0.state.connected }
+    }
+
     @objc private func checkForUpdates() {
         Updates.shared.checkNow()
     }
 
-    @objc private func chooseFiles() {
-        controller.files.chooseAndSend(to: controller.state.peerName ?? "the other computer")
+    @objc private func chooseFiles(_ item: NSMenuItem) {
+        guard let link = link(of: item) else { return }
+        link.files.chooseAndSend(to: link.name)
     }
 
-    @objc private func revealReceived() {
-        controller.files.revealRecent()
+    @objc private func revealReceived(_ item: NSMenuItem) {
+        link(of: item)?.files.revealRecent()
     }
 
-    @objc private func clearFileProblem() {
-        controller.files.clearProblem()
+    @objc private func clearFileProblem(_ item: NSMenuItem) {
+        link(of: item)?.files.clearProblem()
     }
 
     func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        controller.state.connected ? .copy : []
+        dropTarget != nil ? .copy : []
     }
 
     func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         guard let urls = sender.draggingPasteboard.readObjects(
             forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty else { return false }
-        controller.files.send(urls)
+        guard let target = dropTarget else { return false }
+        target.files.send(urls)
         return true
     }
 
-    @objc private func toggleViewing() {
-        if controller.state.viewingPeer { controller.stopViewing() } else { controller.viewPeerScreen() }
+    @objc private func toggleViewing(_ item: NSMenuItem) {
+        guard let link = link(of: item) else { return }
+        if link.state.viewingPeer { link.stopViewing() } else { link.viewPeerScreen() }
     }
 
-    @objc private func stopSharing() {
-        controller.screenHost.stop()
+    @objc private func stopSharing(_ item: NSMenuItem) {
+        link(of: item)?.screenHost.stop()
     }
 
-    @objc private func toggleControl() {
-        controller.toggle()
+    @objc private func toggleControl(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String else { return }
+        controller.toggle(peer: id)
+    }
+
+    @objc private func returnHere() {
+        controller.returnToLocal(notifyPeer: true)
     }
 
     @objc private func showSettings() {

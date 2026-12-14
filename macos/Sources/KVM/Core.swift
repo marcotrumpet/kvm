@@ -243,7 +243,7 @@ struct CoreError: Error, CustomStringConvertible {
 /// Swift wrapper over the C ABI in ffi/include/kvm.h.
 final class Core {
     private let node: OpaquePointer
-    /// For a `remotesOf` handle: the node it shares, kept alive (and freed) after it.
+    /// For a `remotesOf` or `secondaryOf` handle: the node it shares, kept alive (and freed) after it.
     private let parent: Core?
     let id: String
     /// Set before calling `setPeer`. Runs on the core's event thread.
@@ -285,6 +285,13 @@ final class Core {
     /// has the same id and every per-link method; `onEvent` gets that link's events.
     init(remotesOf core: Core) {
         node = kvm_node_remotes(core.node)
+        parent = core
+        id = core.id
+    }
+
+    /// Another handle on `core`'s node, with a link of its own: for another paired computer.
+    init(secondaryOf core: Core) {
+        node = kvm_node_secondary(core.node)
         parent = core
         id = core.id
     }

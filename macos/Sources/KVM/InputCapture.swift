@@ -34,11 +34,15 @@ struct Hotkey: Equatable {
 }
 
 /// Session-wide event tap on its own high-priority thread. In local mode it only watches
-/// for the hotkey; in remote mode it swallows all input and forwards it to the peer.
+/// for the hotkeys; in remote mode it swallows all input and forwards it to the peer being
+/// controlled (one of several paired computers). Peers are named by their ids.
 final class InputCapture {
     private struct State {
         var remote = false
-        var hotkey = Hotkey.default
+        /// Where input goes while remote.
+        var target: Core?
+        /// Each paired computer's shortcut.
+        var hotkeys: [(hotkey: Hotkey, peer: String)] = []
         /// Modifiers held locally when control moved to the peer. Their releases must
         /// still reach this Mac, or they would stay stuck down here.
         var localHeld: Set<UInt16> = []
@@ -61,17 +65,18 @@ final class InputCapture {
         var syntheticModifiers: Set<UInt16> = []
         var keysDown: Set<UInt16> = []
         var buttonsDown: Set<Int> = []
-        /// The screen viewer's picture (global coordinates) and whether entering it should
-        /// take control. Re-armed only once the pointer has been seen outside it.
-        var hoverRect: CGRect?
-        var hoverArmed = false
-        /// Moving the pointer across: the side of this Mac the peer is on (nil: off), this
-        /// Mac's displays, and how far the pointer has been pushed past that side. Re-armed
-        /// only once the pointer has been seen off the edge.
-        var edgeSide: Edge?
+        /// Each open screen viewer's picture (global coordinates), by peer, and whether
+        /// entering it should take control. Re-armed only once the pointer has been seen
+        /// outside it.
+        var hoverRects: [String: CGRect] = [:]
+        var hoverArmed: Set<String> = []
+        /// Moving the pointer across: the peer on each side of this Mac (none: off), this
+        /// Mac's displays, and how far the pointer has been pushed past a side. A side is
+        /// re-armed only once the pointer has been seen off it.
+        var edges: [Edge: String] = [:]
         var edgeDisplays: [CGRect] = []
         var edgePush = 0.0
-        var edgeArmed = false
+        var edgeArmed: Set<Edge> = []
         /// Unforwardable keys already logged, so each is reported once.
         var loggedUnknown: Set<Int> = []
         /// The three-finger swipe in progress: direction (1 horizontal, 2 vertical) and how far.
@@ -80,68 +85,83 @@ final class InputCapture {
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
-    private let core: Core
+    /// The peer being controlled (nil while local).
+    private var core: Core? { state.withLock { $0.target } }
     private var tap: CFMachPort?
-    /// Called on the tap thread when the hotkey is pressed.
-    var onHotkey: (() -> Void)?
-    /// Called on the tap thread when the pointer enters the viewer's picture (global point).
-    var onHoverEnter: ((CGPoint) -> Void)?
-    /// Called on the tap thread when the pointer is pushed past this Mac's edge towards the
-    /// peer (the point on the edge where it left).
-    var onEdgePush: ((CGPoint) -> Void)?
+    /// Called on the tap thread when a peer's hotkey is pressed (its id).
+    var onHotkey: ((String) -> Void)?
+    /// Called on the tap thread when the pointer enters a viewer's picture (peer id, global point).
+    var onHoverEnter: ((String, CGPoint) -> Void)?
+    /// Called on the tap thread when the pointer is pushed past this Mac's edge towards a
+    /// peer (its id, the point on the edge where it left).
+    var onEdgePush: ((String, CGPoint) -> Void)?
     /// How far past the edge (points) counts as leaving, not just reaching it.
     private static let edgePushToLeave = 40.0
     /// Pushes this close to an end of the edge (hot corners, the menu bar's corner) don't count.
     private static let edgeCornerMargin: CGFloat = 24
 
-    /// Main thread: which side of this Mac the peer is on (nil: don't move across), and
+    /// Main thread: which peer is on which side of this Mac (none: don't move across), and
     /// this Mac's displays. Call again when they change.
-    func setEdge(side: Edge?, displays: [CGRect]) {
+    func setEdges(_ edges: [Edge: String], displays: [CGRect]) {
         state.withLock {
-            if $0.edgeSide != side { $0.edgeArmed = false }
-            $0.edgeSide = side
+            for side in Edge.allCases where $0.edges[side] != edges[side] { $0.edgeArmed.remove(side) }
+            $0.edges = edges
             $0.edgeDisplays = displays
             $0.edgePush = 0
         }
     }
 
-    /// Back from the peer: don't go straight back until the pointer has left the edge.
+    /// Back from a peer: don't go straight back until the pointer has left the edge.
     func disarmEdge() {
         state.withLock {
-            $0.edgeArmed = false
+            $0.edgeArmed = []
             $0.edgePush = 0
         }
     }
 
-    /// Main thread: where the viewer's picture is, or nil to stop watching.
-    func setHoverRect(_ rect: CGRect?) {
+    /// Main thread: where `peer`'s viewer picture is, or nil to stop watching it.
+    func setHoverRect(_ rect: CGRect?, peer: String) {
         state.withLock {
-            if $0.hoverRect == nil, let rect { $0.hoverArmed = !rect.contains(CGEvent(source: nil)?.location ?? .zero) }
-            $0.hoverRect = rect
+            if $0.hoverRects[peer] == nil, let rect, !rect.contains(CGEvent(source: nil)?.location ?? .zero) {
+                $0.hoverArmed.insert(peer)
+            }
+            if rect == nil { $0.hoverArmed.remove(peer) }
+            $0.hoverRects[peer] = rect
         }
     }
 
-    /// The pointer may still be over the picture (e.g. after the hotkey): don't take control
+    /// The pointer may still be over a picture (e.g. after the hotkey): don't take control
     /// again until it has left.
     func disarmHover() {
-        state.withLock { $0.hoverArmed = false }
-    }
-
-    init(core: Core) {
-        self.core = core
+        state.withLock { $0.hoverArmed = [] }
     }
 
     var isRunning: Bool { tap != nil }
 
-    func setHotkey(_ hotkey: Hotkey) {
-        state.withLock { $0.hotkey = hotkey }
+    /// Each paired computer's shortcut (peers without one left out).
+    func setHotkeys(_ hotkeys: [(hotkey: Hotkey, peer: String)]) {
+        state.withLock { $0.hotkeys = hotkeys }
     }
 
-    /// Starts swallowing and forwarding input. Call from the tap thread or main thread.
-    func beginRemote() {
+    /// Starts swallowing input and forwarding it to `target`, or switches it to another
+    /// peer. Call from the tap thread or main thread.
+    func beginRemote(to target: Core) {
         let held = KeyMap.heldModifiers(in: CGEventSource.flagsState(.hidSystemState))
+        let switching = state.withLock { s -> Bool in
+            guard s.remote else { return false }
+            s.target = target
+            s.sentModifiers = []
+            s.syntheticModifiers = []
+            s.keysDown = []
+            s.buttonsDown = []
+            s.fracX = 0
+            s.fracY = 0
+            return true
+        }
+        guard !switching else { return }
         state.withLock {
             $0.remote = true
+            $0.target = target
             $0.localHeld = held
             $0.sentModifiers = []
             $0.syntheticModifiers = []
@@ -159,6 +179,7 @@ final class InputCapture {
     func endRemote() {
         let strays = state.withLock { s -> Int in
             s.remote = false
+            s.target = nil
             s.parked = nil
             s.parkWatch?.cancel()
             s.parkWatch = nil
@@ -231,13 +252,14 @@ final class InputCapture {
         if type == .keyDown || type == .keyUp {
             let vk = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
             if type == .keyDown {
-                let isHotkey = state.withLock { s -> Bool in
-                    guard s.hotkey.matches(keyCode: vk, flags: event.flags) else { return false }
+                let hotkeyPeer = state.withLock { s -> String? in
+                    guard let match = s.hotkeys.first(where: { $0.hotkey.matches(keyCode: vk, flags: event.flags) })
+                    else { return nil }
                     s.swallowKeyUp.insert(vk)
-                    return true
+                    return match.peer
                 }
-                if isHotkey {
-                    if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 { onHotkey?() }
+                if let hotkeyPeer {
+                    if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 { onHotkey?(hotkeyPeer) }
                     return nil
                 }
             } else if state.withLock({ $0.swallowKeyUp.remove(vk) != nil }) {
@@ -259,7 +281,7 @@ final class InputCapture {
                 logUnknown(nx | 0x10000, "media key NX \(nx)")
                 return pass
             }
-            core.sendConsumer(usage: usage, down: down)
+            core?.sendConsumer(usage: usage, down: down)
             return nil
         }
         forward(type: type, event: event)
@@ -275,18 +297,19 @@ final class InputCapture {
     }
 
     private func watchHover(_ location: CGPoint) {
-        let entered = state.withLock { s -> Bool in
-            guard let rect = s.hoverRect else { return false }
-            // A few points inside, so brushing the window edge doesn't count.
-            guard rect.insetBy(dx: 6, dy: 6).contains(location) else {
-                if !rect.contains(location) { s.hoverArmed = true }
-                return false
+        let entered = state.withLock { s -> String? in
+            var entered: String?
+            for (peer, rect) in s.hoverRects {
+                // A few points inside, so brushing the window edge doesn't count.
+                guard rect.insetBy(dx: 6, dy: 6).contains(location) else {
+                    if !rect.contains(location) { s.hoverArmed.insert(peer) }
+                    continue
+                }
+                if entered == nil, s.hoverArmed.remove(peer) != nil { entered = peer }
             }
-            guard s.hoverArmed else { return false }
-            s.hoverArmed = false
-            return true
+            return entered
         }
-        if entered { onHoverEnter?(location) }
+        if let entered { onHoverEnter?(entered, location) }
     }
 
     /// macOS holds the cursor at the screen's edge, so pushes past it show only in the
@@ -294,34 +317,39 @@ final class InputCapture {
     private func watchEdge(_ event: CGEvent) {
         let p = event.location
         let dx = event.getDoubleValueField(.mouseEventDeltaX), dy = event.getDoubleValueField(.mouseEventDeltaY)
-        let pushed = state.withLock { s -> Bool in
-            guard let side = s.edgeSide, let r = s.edgeDisplays.first(where: { $0.contains(p) }) else { return false }
-            let (atEdge, push): (Bool, Double) = switch side {
-            case .left: (p.x < r.minX + 1, -dx)
-            case .right: (p.x >= r.maxX - 1, dx)
-            case .top: (p.y < r.minY + 1, -dy)
-            case .bottom: (p.y >= r.maxY - 1, dy)
-            }
-            guard atEdge, Displays.isOuter(p, of: r, edge: side, among: s.edgeDisplays) else {
-                s.edgeArmed = true
+        let pushed = state.withLock { s -> String? in
+            guard !s.edges.isEmpty, let r = s.edgeDisplays.first(where: { $0.contains(p) }) else { return nil }
+            var atAnyEdge = false
+            for (side, peer) in s.edges {
+                let (atEdge, push): (Bool, Double) = switch side {
+                case .left: (p.x < r.minX + 1, -dx)
+                case .right: (p.x >= r.maxX - 1, dx)
+                case .top: (p.y < r.minY + 1, -dy)
+                case .bottom: (p.y >= r.maxY - 1, dy)
+                }
+                guard atEdge, Displays.isOuter(p, of: r, edge: side, among: s.edgeDisplays) else {
+                    s.edgeArmed.insert(side)
+                    continue
+                }
+                atAnyEdge = true
+                let m = InputCapture.edgeCornerMargin
+                let ends = side == .left || side == .right ? [CGPoint(x: p.x, y: p.y - m), CGPoint(x: p.x, y: p.y + m)]
+                                                           : [CGPoint(x: p.x - m, y: p.y), CGPoint(x: p.x + m, y: p.y)]
+                guard s.edgeArmed.contains(side), push >= 0, event.flags.intersection(Hotkey.relevantFlags).isEmpty,
+                      ends.allSatisfy({ e in s.edgeDisplays.contains { $0.contains(e) } }) else {
+                    s.edgePush = 0
+                    return nil
+                }
+                s.edgePush += push
+                guard s.edgePush >= InputCapture.edgePushToLeave else { return nil }
                 s.edgePush = 0
-                return false
+                s.edgeArmed.remove(side)
+                return peer
             }
-            let m = InputCapture.edgeCornerMargin
-            let ends = side == .left || side == .right ? [CGPoint(x: p.x, y: p.y - m), CGPoint(x: p.x, y: p.y + m)]
-                                                       : [CGPoint(x: p.x - m, y: p.y), CGPoint(x: p.x + m, y: p.y)]
-            guard s.edgeArmed, push >= 0, event.flags.intersection(Hotkey.relevantFlags).isEmpty,
-                  ends.allSatisfy({ e in s.edgeDisplays.contains { $0.contains(e) } }) else {
-                s.edgePush = 0
-                return false
-            }
-            s.edgePush += push
-            guard s.edgePush >= InputCapture.edgePushToLeave else { return false }
-            s.edgePush = 0
-            s.edgeArmed = false
-            return true
+            if !atAnyEdge { s.edgePush = 0 }
+            return nil
         }
-        if pushed { onEdgePush?(p) }
+        if let pushed { onEdgePush?(pushed, p) }
     }
 
     /// Swallowing a move doesn't stop the pointer here: only being detached from the mouse
@@ -380,8 +408,8 @@ final class InputCapture {
             }
             return (presses, releases)
         }
-        for vk in releases { if let hid = KeyMap.hid(fromVK: vk) { core.sendKey(hid: hid, down: false) } }
-        for vk in presses { if let hid = KeyMap.hid(fromVK: vk) { core.sendKey(hid: hid, down: true) } }
+        for vk in releases { if let hid = KeyMap.hid(fromVK: vk) { core?.sendKey(hid: hid, down: false) } }
+        for vk in presses { if let hid = KeyMap.hid(fromVK: vk) { core?.sendKey(hid: hid, down: true) } }
     }
 
     private func releaseSyntheticModifiersIfIdle() {
@@ -392,7 +420,7 @@ final class InputCapture {
             s.syntheticModifiers.removeAll()
             return synthetic
         }
-        for vk in releases { if let hid = KeyMap.hid(fromVK: vk) { core.sendKey(hid: hid, down: false) } }
+        for vk in releases { if let hid = KeyMap.hid(fromVK: vk) { core?.sendKey(hid: hid, down: false) } }
     }
 
     private func forward(type: CGEventType, event: CGEvent) {
@@ -406,7 +434,7 @@ final class InputCapture {
                 s.fracY -= dy
                 return (Int64(dx), Int64(dy))
             }
-            if dx != 0 || dy != 0 { core.sendMotion(dx: dx, dy: dy) }
+            if dx != 0 || dy != 0 { core?.sendMotion(dx: dx, dy: dy) }
         case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp:
             let button = switch type {
             case .leftMouseDown, .leftMouseUp: 0
@@ -415,7 +443,7 @@ final class InputCapture {
             }
             let down = type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown
             if down { syncModifiers(to: event.flags) }
-            core.sendButton(button, down: down)
+            core?.sendButton(button, down: down)
             state.withLock { if down { $0.buttonsDown.insert(button) } else { $0.buttonsDown.remove(button) } }
             if !down { releaseSyntheticModifiersIfIdle() }
         case .scrollWheel:
@@ -423,22 +451,22 @@ final class InputCapture {
                 // A mouse wheel: forward notches so the peer scrolls like a local wheel.
                 let dy = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
                 let dx = event.getIntegerValueField(.scrollWheelEventDeltaAxis2)
-                if dx != 0 || dy != 0 { core.sendWheel(dx: Int16(clamping: dx), dy: Int16(clamping: dy)) }
+                if dx != 0 || dy != 0 { core?.sendWheel(dx: Int16(clamping: dx), dy: Int16(clamping: dy)) }
             } else {
                 let sy = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
                 let sx = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)
-                if sx != 0 || sy != 0 { core.sendMotion(dx: 0, dy: 0, scrollX: sx, scrollY: sy) }
+                if sx != 0 || sy != 0 { core?.sendMotion(dx: 0, dy: 0, scrollX: sx, scrollY: sy) }
             }
         case .keyDown, .keyUp:
             let vk = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
             let down = type == .keyDown
             if let hid = KeyMap.hid(fromVK: vk) {
                 if down { syncModifiers(to: event.flags) }
-                core.sendKey(hid: hid, down: down)
+                core?.sendKey(hid: hid, down: down)
                 state.withLock { if down { $0.keysDown.insert(vk) } else { $0.keysDown.remove(vk) } }
                 if !down { releaseSyntheticModifiersIfIdle() }
             } else if let usage = MediaKeys.usage(forSpecialVK: vk) {
-                core.sendConsumer(usage: usage, down: type == .keyDown)
+                core?.sendConsumer(usage: usage, down: type == .keyDown)
             } else {
                 logUnknown(Int(vk), String(format: "key code 0x%02X", vk))
             }
@@ -450,12 +478,12 @@ final class InputCapture {
             }
             if vk == KeyMap.capsLockVK {
                 // Each caps lock flag change is one press of the key.
-                core.sendKey(hid: hid, down: true)
-                core.sendKey(hid: hid, down: false)
+                core?.sendKey(hid: hid, down: true)
+                core?.sendKey(hid: hid, down: false)
             } else if let m = KeyMap.modifiers[vk] {
                 let down = event.flags.rawValue & m.deviceMask != 0
                 if !down, state.withLock({ $0.localHeld.contains(vk) }) { return }
-                core.sendKey(hid: hid, down: down)
+                core?.sendKey(hid: hid, down: down)
                 state.withLock {
                     if down { $0.sentModifiers.insert(vk) } else { $0.sentModifiers.remove(vk) }
                     $0.syntheticModifiers.remove(vk)
@@ -492,7 +520,7 @@ final class InputCapture {
         default: .changed
         }
         let field = kind == .magnify ? InputCapture.gestureMagnification : InputCapture.gestureRotation
-        core.sendGesture(Gesture(kind: kind, phase: phase, value: e.getDoubleValueField(field)))
+        core?.sendGesture(Gesture(kind: kind, phase: phase, value: e.getDoubleValueField(field)))
     }
 
     /// Three-finger swipes (dock swipe events). macOS ignores synthetic ones, so the peer
@@ -522,8 +550,8 @@ final class InputCapture {
             pressOnPeer(finished.progress < 0 ? 0x4F : 0x50, modifiers: [0xE0])
         case 2:
             if finished.progress < 0 {
-                core.sendConsumer(usage: 0x29F, down: true) // Mission Control
-                core.sendConsumer(usage: 0x29F, down: false)
+                core?.sendConsumer(usage: 0x29F, down: true) // Mission Control
+                core?.sendConsumer(usage: 0x29F, down: false)
             } else {
                 pressOnPeer(0x51, modifiers: [0xE0]) // App Exposé: ⌃↓
             }
@@ -534,9 +562,9 @@ final class InputCapture {
 
     /// A key press (HID usages) with modifiers, on the peer.
     private func pressOnPeer(_ usage: UInt16, modifiers: [UInt16]) {
-        for m in modifiers { core.sendKey(hid: m, down: true) }
-        core.sendKey(hid: usage, down: true)
-        core.sendKey(hid: usage, down: false)
-        for m in modifiers.reversed() { core.sendKey(hid: m, down: false) }
+        for m in modifiers { core?.sendKey(hid: m, down: true) }
+        core?.sendKey(hid: usage, down: true)
+        core?.sendKey(hid: usage, down: false)
+        for m in modifiers.reversed() { core?.sendKey(hid: m, down: false) }
     }
 }

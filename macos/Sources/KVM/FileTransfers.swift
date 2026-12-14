@@ -114,6 +114,9 @@ final class FileTransfers: NSObject, ObservableObject, UNUserNotificationCenterD
             guard granted else { return }
             let content = UNMutableNotificationContent()
             content.title = items.count == 1 ? "Received \(items[0].lastPathComponent)" : "Received \(items.count) items"
+            // Which items: with several paired computers, the delegate (the last FileTransfers
+            // made) may not be the one that received them.
+            content.userInfo = ["paths": items.map(\.path)]
             content.body = files == 1 ? "Saved to \(Settings.downloadDirectory.lastPathComponent). Click to show it."
                 : "\(files) files saved to \(Settings.downloadDirectory.lastPathComponent). Click to show them."
             center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
@@ -122,7 +125,14 @@ final class FileTransfers: NSObject, ObservableObject, UNUserNotificationCenterD
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
-        DispatchQueue.main.async { self.revealRecent() }
+        let paths = response.notification.request.content.userInfo["paths"] as? [String]
+        DispatchQueue.main.async {
+            if let paths, !paths.isEmpty {
+                NSWorkspace.shared.activateFileViewerSelecting(paths.map { URL(fileURLWithPath: $0) })
+            } else {
+                self.revealRecent()
+            }
+        }
         completionHandler()
     }
 

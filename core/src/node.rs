@@ -1,5 +1,5 @@
-//! Identity, endpoint setup, local discovery, pairing, and the self-healing link to the
-//! paired peer.
+//! Identity, endpoint setup, local discovery, pairing, and the self-healing links to the
+//! paired peers.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -58,8 +58,9 @@ pub struct Node {
 }
 
 struct Inner {
-    /// Where incoming session connections from the paired peer go (accepting side only).
-    session_conns: Mutex<Option<(EndpointId, mpsc::UnboundedSender<Connection>)>>,
+    /// Where incoming session connections from each paired peer go (accepting side only).
+    /// One entry per [`Node::link`]: a machine can be paired with several computers.
+    session_conns: Mutex<HashMap<EndpointId, mpsc::UnboundedSender<Connection>>>,
     /// Where incoming session connections from trusted remote controls go.
     remote_conns: Mutex<Option<(HashSet<EndpointId>, mpsc::UnboundedSender<Connection>)>>,
     /// Pairing requests waiting for the local user's decision.
@@ -104,7 +105,7 @@ impl Node {
             endpoint,
             name,
             inner: Arc::new(Inner {
-                session_conns: Mutex::new(None),
+                session_conns: Mutex::default(),
                 remote_conns: Mutex::new(None),
                 pending_pairs: Mutex::default(),
                 events,
@@ -141,7 +142,9 @@ impl Node {
         self.inner.events_rx.lock().unwrap().take()
     }
 
-    /// Keeps a session with `peer` alive for as long as the returned [`Link`] exists.
+    /// Keeps a session with `peer` alive for as long as the returned [`Link`] exists. Links
+    /// to different peers run side by side; a second link to the same peer replaces the
+    /// first one's accept route.
     ///
     /// Exactly one side dials: the one with the smaller id. The other accepts, and a new
     /// incoming connection from the peer replaces the current one, so a restarted peer
@@ -151,14 +154,13 @@ impl Node {
             return self.dial(peer);
         }
         let (tx, rx) = mpsc::unbounded_channel();
-        *self.inner.session_conns.lock().unwrap() = Some((peer, tx));
-        self.start_link(Target::Accept(rx), Route::Peer(peer))
+        self.inner.session_conns.lock().unwrap().insert(peer, tx.clone());
+        self.start_link(Target::Accept(rx), Route::Peer(peer, tx))
     }
 
     /// Like [`Node::link`], but this side always dials: for a remote control, whose
     /// computers accept it through [`Node::accept_remotes`].
     pub fn dial(&self, peer: EndpointId) -> (Link, mpsc::UnboundedReceiver<Event>) {
-        *self.inner.session_conns.lock().unwrap() = None;
         self.start_link(Target::Dial(peer), Route::None)
     }
 
@@ -250,9 +252,10 @@ impl Node {
     /// a trusted remote control.
     fn route_session(&self, conn: Connection) {
         let remote = conn.remote_id();
-        let routed = match self.inner.session_conns.lock().unwrap().as_ref() {
-            Some((peer, tx)) if *peer == remote => tx.send(conn.clone()).is_ok(),
-            _ => match self.inner.remote_conns.lock().unwrap().as_ref() {
+        let peer_route = self.inner.session_conns.lock().unwrap().get(&remote).cloned();
+        let routed = match peer_route {
+            Some(tx) => tx.send(conn.clone()).is_ok(),
+            None => match self.inner.remote_conns.lock().unwrap().as_ref() {
                 Some((allowed, tx)) if allowed.contains(&remote) => tx.send(conn.clone()).is_ok(),
                 _ => false,
             },
@@ -410,7 +413,8 @@ enum Target {
 /// Which accept route a link owns, cleared when it is dropped.
 enum Route {
     None,
-    Peer(EndpointId),
+    /// With the sender it registered, to tell it from a newer link's.
+    Peer(EndpointId, mpsc::UnboundedSender<Connection>),
     Remotes,
 }
 
@@ -617,12 +621,13 @@ impl Link {
 impl Drop for Link {
     fn drop(&mut self) {
         self.task.abort();
-        match self.route {
+        match &self.route {
             Route::None => {}
-            Route::Peer(peer) => {
+            Route::Peer(peer, tx) => {
+                // Only our own route: a newer link to the same peer may have replaced it.
                 let mut conns = self.node.session_conns.lock().unwrap();
-                if conns.as_ref().is_some_and(|(p, _)| *p == peer) {
-                    *conns = None;
+                if conns.get(peer).is_some_and(|current| current.same_channel(tx)) {
+                    conns.remove(peer);
                 }
             }
             Route::Remotes => *self.node.remote_conns.lock().unwrap() = None,

@@ -4,27 +4,19 @@ import SwiftUI
 
 struct SettingsView: View {
     let myID: String
+    let controller: Controller
     @ObservedObject var state: AppState
     @ObservedObject var pairing: Pairing
     @ObservedObject var remotes: RemoteState
-    let saveHotkey: (Hotkey) -> Void
     /// Returns false if the helper install was cancelled or failed.
     let setPauseAwdl: (Bool) -> Bool
     /// Returns an error message on failure.
     let uninstallAwdlHelper: () -> String?
-    /// The arrangement for moving the pointer across changed.
-    let edgeChanged: () -> Void
     let setSendMicrophone: (Bool) -> Void
 
-    @State private var peerID = Settings.peerID ?? ""
+    @State private var peerID = ""
     @State private var peerError: String?
-    @State private var hotkey = Settings.hotkey
-    @State private var edgeEnabled = Settings.edgeEnabled
-    @State private var edgePlacement = Settings.edgePlacement
-    @State private var edgeOffset = Settings.edgeOffset
     @State private var localDisplays = Displays.current()
-    @State private var recording = false
-    @State private var monitor: Any?
     @State private var launchAtLogin = Settings.launchAtLogin
     @State private var lockTogether = Settings.lockTogether
     @State private var wakePeer = Settings.wakePeer
@@ -59,20 +51,27 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            Section("Pairing") {
-                if let pairedID = pairing.pairedID {
-                    LabeledContent(pairing.pairedName ?? String(pairedID.prefix(12)) + "…") {
+            Section {
+                if state.links.isEmpty {
+                    Text("Not paired. Pick the other computer below.").foregroundStyle(.secondary)
+                }
+                ForEach(state.links, id: \.id) { link in
+                    LabeledContent(link.name) {
                         HStack {
-                            Text(connectionText).foregroundStyle(.secondary)
-                            Button("Unpair") { pairing.unpair() }
+                            Text(connectionText(link.state)).foregroundStyle(.secondary)
+                            Button("Unpair") { pairing.unpair(link.id) }
                         }
                     }
-                } else {
-                    Text("Not paired. Pick the other computer below.").foregroundStyle(.secondary)
                 }
                 if let message = pairing.message {
                     Text(message).foregroundStyle(.secondary)
                 }
+            } header: {
+                Text("Paired computers")
+            } footer: {
+                Text("Pair with as many computers as you like. Switch to each with its own shortcut, by moving the pointer to its side, or by clicking in its screen viewer.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section {
@@ -85,7 +84,7 @@ struct SettingsView: View {
                 }
                 ForEach(pairing.nearby) { machine in
                     LabeledContent(machine.name) {
-                        if machine.id == pairing.pairedID {
+                        if pairing.isPaired(machine.id) {
                             Label("Paired", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
                         } else if let outgoing = pairing.outgoing, outgoing.id == machine.id {
                             HStack(spacing: 8) {
@@ -128,11 +127,17 @@ struct SettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Button("Save") {
+                        Button("Pair") {
                             let id = peerID.trimmingCharacters(in: .whitespacesAndNewlines)
-                            peerError = pairing.adopt(id) ? nil : "That doesn't look like a valid ID."
+                            if pairing.adopt(id) {
+                                peerError = nil
+                                peerID = ""
+                            } else {
+                                peerError = "That doesn't look like a valid ID."
+                            }
                         }
-                        .disabled(peerID.trimmingCharacters(in: .whitespacesAndNewlines) == (pairing.pairedID ?? ""))
+                        .disabled(peerID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                  || pairing.isPaired(peerID.trimmingCharacters(in: .whitespacesAndNewlines)))
                     }
                     if let peerError {
                         Text(peerError).foregroundStyle(.red)
@@ -149,7 +154,7 @@ struct SettingsView: View {
                             .frame(width: 132, height: 132)
                             .accessibilityLabel("Pairing code for KVM on iPhone or iPad")
                     }
-                    Text("Scan this with the Camera or the KVM app on your iPhone or iPad to control this Mac from it. It's added next to the computer paired above, not instead of it.")
+                    Text("Scan this with the Camera or the KVM app on your iPhone or iPad to control this Mac from it. It's added next to the computers paired above, not instead of them.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -167,41 +172,19 @@ struct SettingsView: View {
                 Text("iPhone and iPad")
             }
 
+            ForEach(state.links, id: \.id) { link in
+                PeerSwitchingSection(controller: controller, link: link, peer: link.state, localDisplays: localDisplays)
+            }
+
             Section("Switching") {
-                LabeledContent("Switch shortcut") {
-                    Button(recording ? "Press a shortcut…" : hotkey.display) {
-                        recording ? stopRecording() : startRecording()
-                    }
-                }
-                Text("Press the shortcut on the computer whose keyboard you're using. Use at least one of ⌃ ⌥ ⌘.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Toggle("Switch by moving the pointer to the other screen", isOn: $edgeEnabled)
-                    .onChange(of: edgeEnabled) {
-                        Settings.edgeEnabled = $0
-                        edgeChanged()
-                    }
-                ArrangementView(local: localDisplays, peer: state.peerDisplays,
-                                peerName: pairing.pairedName ?? "Other computer",
-                                side: $edgePlacement, offset: $edgeOffset, enabled: edgeEnabled)
-                    .onChange(of: edgePlacement) {
-                        Settings.edgePlacement = $0
-                        edgeChanged()
-                    }
-                    .onChange(of: edgeOffset) { Settings.edgeOffset = $0 }
-                Text(state.peerDisplays.isEmpty
-                     ? "Drag the other computer's screen to where it is next to this Mac. Its displays show here once it has connected with this version."
-                     : "Drag the other computer's displays to where they are next to this Mac. Push the pointer past that edge to control it, and back to return. Hold ⌃, ⌥, ⇧ or ⌘ to stay at the edge. Arrange this Mac on the other computer too.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
                 Toggle("Wake the other computer", isOn: $wakePeer)
                     .onChange(of: wakePeer) { Settings.wakePeer = $0 }
-                Text("If it's asleep when you press the shortcut, send it a Wake-on-LAN packet (same network only; it needs \"Wake for network access\" turned on).")
+                Text("If it's asleep when you switch to it, send it a Wake-on-LAN packet (same network only; it needs \"Wake for network access\" turned on).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Toggle("Lock both screens together", isOn: $lockTogether)
+                Toggle("Lock the screens together", isOn: $lockTogether)
                     .onChange(of: lockTogether) { Settings.lockTogether = $0 }
-                Text("Locking either computer locks the other too. Unlock each with its own password.")
+                Text("Locking any of the computers locks the others too. Unlock each with its own password.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -334,10 +317,9 @@ struct SettingsView: View {
             let displays = Displays.current()
             if displays != localDisplays { localDisplays = displays }
         }
-        .onDisappear(perform: stopRecording)
     }
 
-    private var connectionText: String {
+    private func connectionText(_ state: PeerState) -> String {
         guard state.connected else { return "Connecting…" }
         var parts = ["Connected"]
         if let direct = state.direct { parts.append(direct ? "direct" : "relayed") }
@@ -354,6 +336,64 @@ struct SettingsView: View {
             }
         }
     }
+}
+
+/// Settings > one paired computer: its shortcut and where it is next to this Mac.
+private struct PeerSwitchingSection: View {
+    let controller: Controller
+    let link: PeerLink
+    @ObservedObject var peer: PeerState
+    let localDisplays: [DisplayInfo]
+
+    @State private var recording = false
+    @State private var monitor: Any?
+
+    private var edgeEnabled: Binding<Bool> {
+        Binding(get: { peer.config.edgeEnabled }, set: { on in link.update { $0.edgeEnabled = on } })
+    }
+
+    private var edgePlacement: Binding<Edge> {
+        Binding(get: { peer.config.edgePlacement }, set: { side in link.update { $0.edgePlacement = side } })
+    }
+
+    private var edgeOffset: Binding<Double?> {
+        Binding(get: { peer.config.edgeOffset }, set: { offset in link.update { $0.edgeOffset = offset } })
+    }
+
+    var body: some View {
+        Section("Switching to \(link.name)") {
+            LabeledContent("Shortcut") {
+                HStack {
+                    Button(recording ? "Press a shortcut…" : peer.config.hotkey?.display ?? "None") {
+                        recording ? stopRecording() : startRecording()
+                    }
+                    if peer.config.hotkey != nil, !recording {
+                        Button("Clear") { controller.setHotkey(nil, for: link.id) }
+                    }
+                }
+            }
+            Text(peer.config.hotkey == nil
+                 ? "No shortcut: control \(link.name) by clicking in its screen viewer (View \(link.name)'s Screen in the menu), or give it one. Use at least one of ⌃ ⌥ ⌘."
+                 : "Press it on this Mac to control \(link.name), and again to come back. Another computer's shortcut switches straight to that one. Use at least one of ⌃ ⌥ ⌘.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Toggle("Switch by moving the pointer to its screen", isOn: edgeEnabled)
+            ArrangementView(local: localDisplays, peer: peer.peerDisplays, peerName: link.name,
+                            side: edgePlacement, offset: edgeOffset, enabled: peer.config.edgeEnabled)
+            if peer.config.edgeEnabled, let other = controller.edgeOwner(of: peer.config.edgePlacement, except: link.id),
+               other.state.config.edgeEnabled {
+                Text("\(other.name) is on that side too: move one of them to another side.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            Text(peer.peerDisplays.isEmpty
+                 ? "Drag its screen to where it is next to this Mac. Its displays show here once it has connected with this version."
+                 : "Drag its displays to where they are next to this Mac. Push the pointer past that edge to control it, and back to return. Hold ⌃, ⌥, ⇧ or ⌘ to stay at the edge. Arrange this Mac on \(link.name) too.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .onDisappear(perform: stopRecording)
+    }
 
     private func startRecording() {
         recording = true
@@ -369,8 +409,8 @@ struct SettingsView: View {
                 return nil
             }
             let label = event.charactersIgnoringModifiers?.uppercased() ?? "?"
-            hotkey = Hotkey(keyCode: event.keyCode, modifiers: flags, label: label.isEmpty ? "?" : label)
-            saveHotkey(hotkey)
+            controller.setHotkey(Hotkey(keyCode: event.keyCode, modifiers: flags, label: label.isEmpty ? "?" : label),
+                                 for: link.id)
             stopRecording()
             return nil
         }

@@ -15,7 +15,6 @@ final class Pairing: ObservableObject {
     }
 
     @Published private(set) var nearby: [Machine] = []
-    @Published private(set) var pairedID = Settings.peerID
     @Published private(set) var outgoing: Outgoing?
     @Published var message: String?
 
@@ -32,9 +31,13 @@ final class Pairing: ObservableObject {
         core.watchMachines()
     }
 
-    /// Name of the paired machine: from the live session, else from discovery.
-    var pairedName: String? {
-        controller.state.peerName ?? nearby.first(where: { $0.id == pairedID })?.name
+    func isPaired(_ id: String) -> Bool {
+        controller.link(id) != nil
+    }
+
+    /// Name of a paired machine: from the live session (or the last one), else from discovery.
+    func name(of id: String) -> String {
+        controller.link(id)?.state.peerName ?? nearby.first(where: { $0.id == id })?.name ?? String(id.prefix(12)) + "…"
     }
 
     func requestPairing(with machine: Machine) {
@@ -43,20 +46,18 @@ final class Pairing: ObservableObject {
         outgoing = Outgoing(id: machine.id, name: machine.name)
     }
 
-    /// Pairs with `id` without asking the other machine (it must do the same with ours).
-    /// Returns false if the id is invalid.
+    /// Pairs with `id` without asking the other machine (it must do the same with ours),
+    /// next to the computers already paired. Returns false if the id is invalid.
     @discardableResult
-    func adopt(_ id: String) -> Bool {
-        guard controller.setPeer(id) else { return false }
-        Settings.peerID = id
-        pairedID = id
-        return true
+    func adopt(_ id: String, name: String? = nil) -> Bool {
+        let added = controller.addPeer(id, name: name)
+        if added { objectWillChange.send() }
+        return added
     }
 
-    func unpair() {
-        controller.clearPeer()
-        Settings.peerID = nil
-        pairedID = nil
+    func unpair(_ id: String) {
+        controller.removePeer(id)
+        objectWillChange.send()
     }
 
     private func handle(_ event: MachineEvent) {
@@ -83,7 +84,7 @@ final class Pairing: ObservableObject {
             let name = outgoing?.name ?? detail
             outgoing = nil
             if accepted {
-                adopt(id)
+                adopt(id, name: name)
                 message = "Paired with \(name)."
             } else if !failed {
                 message = "\(name) declined."
@@ -97,19 +98,29 @@ final class Pairing: ObservableObject {
         let alert = NSAlert()
         alert.messageText = "\(name) wants to pair with this Mac"
         var info = "Check that \(name) shows the same code:\n\n\(Pairing.spaced(code))"
-        if let current = pairedName ?? pairedID.map({ String($0.prefix(8)) }), pairedID != id {
-            info += "\n\nThis replaces the pairing with \(current)."
+        // With one other computer paired, offer to pair instead of it (the usual case
+        // before several could be): it keeps that one's shortcut and arrangement.
+        let others = controller.state.links.filter { $0.id != id }
+        let replacing = others.count == 1 ? others.first : nil
+        if !others.isEmpty {
+            let names = others.map(\.name).joined(separator: ", ")
+            info += "\n\nIt's added next to \(names): switch to each with its own shortcut or from its screen viewer."
         }
         alert.informativeText = info
         alert.addButton(withTitle: "Pair")
         alert.addButton(withTitle: "Decline")
+        if let replacing { alert.addButton(withTitle: "Pair Instead of \(replacing.name)") }
         NSApp.activate(ignoringOtherApps: true)
-        let accept = alert.runModal() == .alertFirstButtonReturn
+        let answer = alert.runModal()
+        let accept = answer != .alertSecondButtonReturn
         if core.respondPairing(id, accept: accept) {
-            if accept {
-                adopt(id)
-                message = "Paired with \(name)."
+            if answer == .alertThirdButtonReturn, let replacing {
+                _ = controller.replacePeer(replacing.id, with: id, name: name)
+                objectWillChange.send()
+            } else if accept {
+                adopt(id, name: name)
             }
+            if accept { message = "Paired with \(name)." }
         } else if accept {
             message = "The request from \(name) expired. Ask again from \(name)."
         }
@@ -118,7 +129,7 @@ final class Pairing: ObservableObject {
     private func askToAcceptRemote(id: String, name: String, code: String) {
         let alert = NSAlert()
         alert.messageText = "\(name) wants to control this Mac"
-        alert.informativeText = "Check that \(name) shows the same code:\n\n\(Pairing.spaced(code))\n\nIt will be able to use this Mac's mouse and keyboard and see its screen. The pairing with your other computer stays as it is."
+        alert.informativeText = "Check that \(name) shows the same code:\n\n\(Pairing.spaced(code))\n\nIt will be able to use this Mac's mouse and keyboard and see its screen. The pairings with your other computers stay as they are."
         alert.addButton(withTitle: "Allow")
         alert.addButton(withTitle: "Decline")
         NSApp.activate(ignoringOtherApps: true)

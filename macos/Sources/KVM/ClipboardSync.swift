@@ -16,6 +16,10 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider {
     /// The change count of the clipboard as we last set it from the peer, so it isn't
     /// sent straight back.
     private var setByPeer: Int?
+    /// The change count of the clipboard when any instance (one per paired computer) last
+    /// offered a peer's copied files on it. Other instances don't pass those on: reading
+    /// them would wait for the transfer on the main thread.
+    private static var filesOfferedAt: Int?
     var connected = false
     /// Send files copied in Finder (off for remote controls, which can't paste them).
     var shareFiles = true
@@ -45,9 +49,15 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider {
     init(core: Core) {
         self.core = core
         super.init()
+        _ = ClipboardSync.prepareCache
+    }
+
+    /// Once per launch, not per instance (one per paired computer, and one for remote
+    /// controls): a computer paired later mustn't drop files another one is offering.
+    private static let prepareCache: Void = {
         try? FileManager.default.removeItem(at: Settings.clipboardCacheDirectory)
         Core.setClipboardDirectory(Settings.clipboardCacheDirectory)
-    }
+    }()
 
     func start() {
         // The pasteboard has no change notification; polling the change count is cheap.
@@ -59,6 +69,7 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider {
         guard pasteboard.changeCount != lastChange else { return }
         lastChange = pasteboard.changeCount
         guard connected, Settings.shareClipboard, pasteboard.changeCount != setByPeer,
+              pasteboard.changeCount != ClipboardSync.filesOfferedAt,
               let item = pasteboard.pasteboardItems?.first,
               Set(item.types.map(\.rawValue)).isDisjoint(with: ClipboardSync.privateTypes) else { return }
         let files = (pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
@@ -150,6 +161,7 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider {
             return item
         }
         write(items)
+        ClipboardSync.filesOfferedAt = NSPasteboard.general.changeCount
     }
 
     private func write(_ items: [NSPasteboardItem]) {

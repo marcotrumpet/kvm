@@ -1,11 +1,14 @@
 # KVM
 
-Share one mouse and keyboard between two computers, peer to peer, on the same network or
+Share one mouse and keyboard between computers, peer to peer, on the same network or
 over the internet. A menu bar app on macOS, a tray app on Windows and Linux (untested on
 real machines so far, see below), plus an iPhone and iPad app that controls a computer.
 
 - **Switching**: a global shortcut, pushing the pointer past the side of the screen the other
   computer is on (Mac to Mac, any number of displays), or hovering over its screen in the viewer.
+- **Several computers**: a Mac can be paired with more than one. Each gets its own shortcut
+  (or none) and its own side, so one Mac can be switched to with a shortcut and another from
+  its screen viewer. The others need nothing new: each just has this Mac as its other computer.
 - **Direct connections** via [iroh](https://github.com/n0-computer/iroh) (QUIC, hole punching,
   relay fallback). No account or server of its own; local discovery by mDNS.
 - **Input**: relative mouse, keys as USB HID usages, media and Mac system keys, mouse wheel
@@ -132,7 +135,8 @@ which would need an audio driver).
 
 To pair: open KVM Settings on the Mac, then on Windows choose the Mac under Pair With in
 the tray menu (or Allow Pairing on Windows and pair from the Mac), and check the code.
-Pairing replaces the Mac's current other computer.
+On a Mac that already has another computer paired, the new one is added next to it (or,
+if you choose, instead of it).
 
 Where mDNS is blocked (guest and office networks), pair by ID instead: Pair Over the
 Internet > Copy This Computer's ID, or copy the Mac's ID (KVM Settings > Pair over the
