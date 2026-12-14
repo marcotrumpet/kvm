@@ -3,6 +3,8 @@
 # from the same signing key.
 # Bump VERSION in macos/build.sh and push, then: Actions > Release > Run workflow, or
 #   gh workflow run release.yml -f notes="one item per line"
+# If only the Windows or Linux build failed, fix it and run again with desktop_only, which
+# adds them to the release already published (gh workflow run release.yml -f desktop_only=true).
 #
 # Secrets:
 #   SPARKLE_PRIVATE_KEY          update signing key (generate_keys -x)
@@ -22,6 +24,10 @@ on:
         default: true
       trace:
         description: "Print each command the scripts run (to debug a failing release)"
+        type: boolean
+        default: false
+      desktop_only:
+        description: "Only the Windows and Linux apps, added to the release already published for this version (when their build failed)"
         type: boolean
         default: false
 
@@ -48,7 +54,8 @@ jobs:
         run: |
           curl -sL -o "$RUNNER_TEMP/winsparkle.zip" https://github.com/vslavik/winsparkle/releases/download/v0.9.4/WinSparkle-0.9.4.zip
           echo "6037df37fc263bd1650a1c4949681a9d40ffe991d01f35892a406cb5d103c976  $RUNNER_TEMP/winsparkle.zip" | sha256sum -c -
-          unzip -q "$RUNNER_TEMP/winsparkle.zip" -d "$RUNNER_TEMP/winsparkle"
+          # No unzip on GitHub's Windows images any more.
+          pwsh -NoProfile -Command "Expand-Archive -Path '$RUNNER_TEMP/winsparkle.zip' -DestinationPath '$RUNNER_TEMP/winsparkle'"
           mkdir -p package
           cp target/release/kvm.exe "$RUNNER_TEMP/winsparkle/WinSparkle-0.9.4/x64/Release/WinSparkle.dll" package/
 
@@ -86,6 +93,7 @@ jobs:
   # Publishes the release with the Mac app as soon as it is built; `desktop` adds the Windows
   # and Linux apps to it once they are.
   mac:
+    if: ${{ !inputs.desktop_only }}
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
@@ -146,6 +154,8 @@ jobs:
   # adds them to the release the mac job published.
   desktop:
     needs: [mac, windows, linux]
+    # Also when the mac job was skipped (desktop_only), not when it failed.
+    if: ${{ !failure() && !cancelled() }}
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
