@@ -175,6 +175,12 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSWindowDelegate {
         sendFiles.representedObject = link.id
         sendFiles.isEnabled = s.connected
         menu.addItem(sendFiles)
+        if !s.connected {
+            let unlock = NSMenuItem(title: "Unlock \(peer) After Restart…", action: #selector(unlockAfterRestart(_:)), keyEquivalent: "")
+            unlock.target = self
+            unlock.representedObject = link.id
+            menu.addItem(unlock)
+        }
         let files = link.files
         for p in files.sending.values {
             menu.addItem(withTitle: "Sending \(p.name)… \(p.percent)%", action: nil, keyEquivalent: "").isEnabled = false
@@ -239,6 +245,11 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSWindowDelegate {
         guard let target = dropTarget else { return false }
         target.files.send(urls)
         return true
+    }
+
+    @objc private func unlockAfterRestart(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String, let link = controller.link(id) else { return }
+        RemoteUnlock.start(for: link)
     }
 
     @objc private func toggleViewing(_ item: NSMenuItem) {

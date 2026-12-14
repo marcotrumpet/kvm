@@ -37,6 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Log.info("KVM \(version) started: accessibility=\(Permissions.accessibility) inputMonitoring=\(Permissions.inputMonitoring)")
         Permissions.resetStaleGrants()
         Updates.shared.start()
+        LoginWindowAccess.refreshIfStale()
         controller = Controller(core: core)
         remotes = RemoteHost(core: Core(remotesOf: core))
         menu = StatusMenu(controller: controller, awdl: awdl, openSettings: { [unowned self] in showSettings() })
@@ -192,6 +193,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 }
 
 let app = NSApplication.shared
-let delegate = AppDelegate()
-app.delegate = delegate
-app.run()
+let arguments = CommandLine.arguments
+if let i = arguments.firstIndex(of: LoginWindowAccess.argument), i + 1 < arguments.count {
+    // Started by launchd at the login window (see LoginWindowAccess), as root.
+    app.setActivationPolicy(.prohibited)
+    let host = LoginWindowHost(userDir: URL(fileURLWithPath: arguments[i + 1], isDirectory: true))
+    host.run()
+    app.run()
+} else {
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    app.run()
+}

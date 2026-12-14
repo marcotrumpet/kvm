@@ -33,6 +33,8 @@ struct SettingsView: View {
     @State private var awdlInstalled = Awdl.isInstalled
     @State private var awdlUp = Awdl.isUp
     @State private var awdlError: String?
+    @State private var loginWindowAccess = Settings.loginWindowAccess && LoginWindowAccess.isInstalled
+    @State private var loginWindowError: String?
     @State private var accessibility = Permissions.accessibility
     @State private var inputMonitoring = Permissions.inputMonitoring
     @State private var screenRecording = Permissions.screenRecording
@@ -187,6 +189,32 @@ struct SettingsView: View {
                 Text("Locking any of the computers locks the others too. Unlock each with its own password.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            Section("After a Restart") {
+                Toggle("Control this Mac at the login window", isOn: $loginWindowAccess)
+                    .onChange(of: loginWindowAccess) { on in
+                        guard on != (Settings.loginWindowAccess && LoginWindowAccess.isInstalled) else { return }
+                        do {
+                            if on { try LoginWindowAccess.install() } else { try LoginWindowAccess.uninstall() }
+                            loginWindowError = nil
+                        } catch {
+                            loginWindowError = on ? "The helper wasn't installed." : "The helper wasn't removed."
+                            loginWindowAccess = !on
+                        }
+                    }
+                Text("After a restart or logging out, the paired computers can see this Mac's login window and type your password, before KVM itself opens. Installing the helper needs your admin password.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("With FileVault on, a restart first asks for the password to unlock the disk, before any app runs. To unlock that from another computer, turn on Remote Login here; the other computer then uses Unlock After Restart in its KVM menu (same network, or a VPN).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("Open Sharing Settings…") {
+                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Sharing-Settings.extension")!)
+                }
+                if let loginWindowError {
+                    Text(loginWindowError).foregroundStyle(.red)
+                }
             }
 
             if awdlUp != nil || awdlInstalled {

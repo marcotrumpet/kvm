@@ -51,6 +51,12 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
     private static let upBitsPerPixel = 0.02
     /// Main thread: whether the screen is being shared.
     var onSharingChanged: ((Bool) -> Void)?
+    /// At the login window (`LoginWindowHost`): grab the display a few times a second rather
+    /// than capture it with ScreenCaptureKit, which wants a user session. Set once at start.
+    static var grabsDisplay = false
+    /// Grabbing instead of capturing: main thread; the display it grabs, on `queue`.
+    private var grabber: DispatchSourceTimer?
+    private var grabbedDisplay: CGDirectDisplayID = 0
 
     init(core: Core) {
         self.core = core
@@ -58,12 +64,12 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         audioEncoder.onPayload = { [core] in core.sendAudio($0) }
     }
 
-    var isSharing: Bool { stream != nil }
+    var isSharing: Bool { stream != nil || grabber != nil }
 
     /// Main thread.
     func start(_ params: VideoParams) {
         lastParams = params
-        if stream != nil {
+        if stream != nil || grabber != nil {
             // Already streaming: the viewer changed its settings, window size or display.
             let display = target(for: params)
             if display != capturedDisplay {
@@ -78,7 +84,7 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
             return
         }
         guard !starting else { return }
-        guard Permissions.screenRecording else {
+        guard ScreenHost.grabsDisplay || Permissions.screenRecording else {
             Log.warn("screen sharing requested but Screen Recording is not granted")
             Permissions.requestScreenRecording()
             return
@@ -98,8 +104,11 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
 
     /// Main thread.
     func stop() {
+        let wasSharing = isSharing
         let stream = self.stream
         self.stream = nil
+        grabber?.cancel()
+        grabber = nil
         capturedDisplay = 0
         VirtualDisplay.shared.remove(owner: self)
         stream?.stopCapture { _ in }
@@ -112,7 +121,7 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
             nativeSize = .zero
             level = 0
         }
-        if stream != nil {
+        if wasSharing {
             Log.info("screen sharing stopped")
             onSharingChanged?(false)
         }
@@ -127,6 +136,16 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
 
     /// Main thread: the viewer picked another display; capture it without restarting.
     private func switchDisplay(to id: CGDirectDisplayID, params: VideoParams) {
+        if grabber != nil {
+            capturedDisplay = id
+            let native = ScreenHost.pixelSize(of: id)
+            queue.async { [self] in
+                grabbedDisplay = id
+                nativeSize = native
+                reconfigure(params)
+            }
+            return
+        }
         Task { @MainActor in
             do {
                 let display = try await ScreenHost.scDisplay(id)
@@ -209,6 +228,11 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
 
     @MainActor
     private func begin(_ params: VideoParams) async throws {
+        if ScreenHost.grabsDisplay {
+            let id = target(for: params)
+            if ScreenHost.grab(id) != nil { return try beginGrabbing(id, params) }
+            Log.warn("grabbing display \(id) failed: trying ScreenCaptureKit")
+        }
         let display = try await ScreenHost.scDisplay(target(for: params))
         capturedDisplay = display.displayID
         // Native pixel size, scaled down to fit what the viewer asked for.
@@ -395,6 +419,101 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         applyBitrate(session)
         VTCompressionSessionPrepareToEncodeFrames(session)
         return session
+    }
+
+    // MARK: Grabbing (login window)
+
+    private typealias CreateImage = @convention(c) (CGDirectDisplayID) -> Unmanaged<CGImage>?
+    /// CGDisplayCreateImage: gone from the SDK, still in CoreGraphics, and what works
+    /// before anyone logs in.
+    private static let createImage: CreateImage? = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGDisplayCreateImage")
+        .map { unsafeBitCast($0, to: CreateImage.self) }
+
+    private static func grab(_ id: CGDirectDisplayID) -> CGImage? {
+        createImage?(id)?.takeRetainedValue()
+    }
+
+    private static func pixelSize(of id: CGDirectDisplayID) -> CGSize {
+        if let mode = CGDisplayCopyDisplayMode(id) { return CGSize(width: mode.pixelWidth, height: mode.pixelHeight) }
+        return CGSize(width: CGDisplayPixelsWide(id), height: CGDisplayPixelsHigh(id))
+    }
+
+    @MainActor
+    private func beginGrabbing(_ id: CGDirectDisplayID, _ params: VideoParams) throws {
+        capturedDisplay = id
+        let native = ScreenHost.pixelSize(of: id)
+        let full = ScreenHost.fit(native, params)
+        let start = queue.sync { () -> Level in
+            wantsHEVC = params.hevc
+            wantsAudio = false
+            nativeSize = native
+            fullSize = full
+            grabbedDisplay = id
+            ladder = ScreenHost.ladder(maxFps: 10, prefer: params.prefer)
+            level = ScreenHost.pick(kbps: targetKbps, full: full, ladder: ladder, current: 0)
+            return ladder[level]
+        }
+        let width = Int(full.width * start.scale) & ~1
+        let height = Int(full.height * start.scale) & ~1
+        let encoder = try queue.sync { try makeEncoder(width: width, height: height) }
+        queue.sync {
+            self.encoder = encoder
+            self.encoderSize = CGSize(width: width, height: height)
+        }
+        forceKeyframe.withLock { $0 = true }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(100))
+        timer.setEventHandler { [weak self] in self?.grabFrame() }
+        timer.resume()
+        grabber = timer
+        Log.info("screen sharing started (grabbing): \(width)x\(height), \(targetKbps) kbit/s")
+    }
+
+    /// On `queue`: one grab, scaled to the encoder's size, with the pointer drawn in.
+    private func grabFrame() {
+        let width = Int(encoderSize.width), height = Int(encoderSize.height)
+        guard width > 0, height > 0, let image = ScreenHost.grab(grabbedDisplay) else { return }
+        var buffer: CVPixelBuffer?
+        let attributes = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary
+        guard CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, attributes, &buffer) == kCVReturnSuccess,
+              let buffer else { return }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        if let context = CGContext(data: CVPixelBufferGetBaseAddress(buffer), width: width, height: height,
+                                   bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+                                   space: CGColorSpaceCreateDeviceRGB(),
+                                   bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) {
+            context.interpolationQuality = .medium
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            drawPointer(in: context, width: width, height: height)
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        lastFrame = buffer
+        encode(buffer, at: CMClockGetTime(CMClockGetHostTimeClock()))
+    }
+
+    /// A grab has no pointer: draw an arrow where it is.
+    private func drawPointer(in context: CGContext, width: Int, height: Int) {
+        guard let location = CGEvent(source: nil)?.location else { return }
+        let bounds = CGDisplayBounds(grabbedDisplay)
+        guard bounds.width > 0, bounds.contains(location) else { return }
+        let scale = CGFloat(width) / bounds.width
+        let x = (location.x - bounds.minX) * scale
+        let y = CGFloat(height) - (location.y - bounds.minY) * scale // the context is bottom-up
+        let s = max(scale, 0.5)
+        let arrow = CGMutablePath()
+        arrow.move(to: CGPoint(x: x, y: y))
+        arrow.addLine(to: CGPoint(x: x, y: y - 17 * s))
+        arrow.addLine(to: CGPoint(x: x + 4.5 * s, y: y - 13 * s))
+        arrow.addLine(to: CGPoint(x: x + 7.5 * s, y: y - 19.5 * s))
+        arrow.addLine(to: CGPoint(x: x + 10 * s, y: y - 18.5 * s))
+        arrow.addLine(to: CGPoint(x: x + 7 * s, y: y - 12 * s))
+        arrow.addLine(to: CGPoint(x: x + 12 * s, y: y - 12 * s))
+        arrow.closeSubpath()
+        context.addPath(arrow)
+        context.setFillColor(CGColor(gray: 0, alpha: 1))
+        context.setStrokeColor(CGColor(gray: 1, alpha: 1))
+        context.setLineWidth(1.2 * s)
+        context.drawPath(using: .fillStroke)
     }
 
     // MARK: Capture (on `queue`)

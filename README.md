@@ -23,6 +23,11 @@ real machines so far, see below), plus an iPhone and iPad app that controls a co
   Microphone" on the controlled Mac, for calls there (a small Core Audio driver).
 - **Lock and wake**: locking either Mac locks both; switching to a sleeping Mac wakes it
   (Wake-on-LAN, same network).
+- **After a restart**: with "Control this Mac at the login window" on (Settings, needs the admin
+  password once), a paired computer can see a Mac's login window and type the password, before
+  KVM itself opens there. With FileVault on, the disk is unlocked first: turn on Remote Login on
+  that Mac, then use "Unlock … After Restart" in the other Mac's KVM menu (SSH, macOS 26 or
+  later, same network or a VPN).
 - **In use from elsewhere**: a panel on the Mac while it is controlled or viewed, with a
   Take Back button.
 - **Wi-Fi**: optionally pauses AWDL (AirDrop's radio hopping) while connected, which removes

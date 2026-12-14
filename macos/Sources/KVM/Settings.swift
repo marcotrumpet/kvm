@@ -20,6 +20,9 @@ struct PeerConfig: Codable, Equatable, Identifiable {
     var displays: Data?
     /// Its MAC address as it last told us, for Wake-on-LAN.
     var wakeAddress: Data?
+    /// For unlocking it after a restart over SSH (FileVault): its user name and address.
+    var unlockUser: String?
+    var unlockHost: String?
 
     /// The side to move the pointer across, if that's on.
     var edgeSide: Edge? { edgeEnabled ? edgePlacement : nil }
@@ -52,6 +55,7 @@ enum Settings {
             defaults.set(try? JSONEncoder().encode(newValue), forKey: "peers")
             // Kept for a downgrade to a single-peer version: the first computer.
             peerID = newValue.first?.id
+            LoginWindowAccess.writePeers(newValue.map(\.id))
         }
     }
 
@@ -201,6 +205,12 @@ enum Settings {
     }
 
     /// Lock the paired computer's screen when this one locks, and the other way round.
+    /// The login-window helper is installed (see `LoginWindowAccess`).
+    static var loginWindowAccess: Bool {
+        get { defaults.bool(forKey: "loginWindowAccess") }
+        set { defaults.set(newValue, forKey: "loginWindowAccess") }
+    }
+
     static var lockTogether: Bool {
         get { defaults.object(forKey: "lockTogether") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "lockTogether") }
