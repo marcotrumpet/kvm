@@ -71,7 +71,9 @@ enum LoginWindowAccess {
         try Admin.run([
             "/bin/mkdir -p \(Admin.quote(installDir))",
             "/usr/sbin/chown root:wheel \(Admin.quote(installDir))",
-            "/bin/chmod 700 \(Admin.quote(installDir))",
+            // Readable by everyone: the app, as the user, checks the installed copy (isCurrent).
+            // The agent's state in here, with the identity, has its own root-only folder.
+            "/bin/chmod 755 \(Admin.quote(installDir))",
             "/bin/rm -rf \(Admin.quote(appCopy))",
             "/usr/bin/ditto \(Admin.quote(bundle)) \(Admin.quote(appCopy))",
             "/usr/sbin/chown -R root:wheel \(Admin.quote(appCopy))",

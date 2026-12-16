@@ -72,6 +72,10 @@ The host adapts the bitrate every 500 ms (AIMD): congestion (a refused frame, or
 delivery time 25 ms above the best seen) cuts it to 70%, then it holds for 2 s; otherwise it
 grows 8% per tick while frames flow, up to the viewer's ceiling, never below 1 Mbit/s.
 
+A Mac host also keeps within what its video encoder can do (`EncoderLoad.swift`): at most two
+frames inside it, skipping the rest, and if that keeps losing frames, a lower frame rate, then
+a smaller picture. It tries more again after a while.
+
 ### Clipboard
 
 Opaque to the core (max 32 MiB). The apps use: `count: u16 BE`, then per entry

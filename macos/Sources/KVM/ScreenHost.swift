@@ -1,5 +1,6 @@
 import CoreMedia
 import os
+import QuartzCore
 import ScreenCaptureKit
 import VideoToolbox
 
@@ -21,6 +22,13 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
     /// The newest captured frame, re-encoded when a keyframe is needed while the screen is
     /// idle (ScreenCaptureKit only delivers frames when something changes).
     private var lastFrame: CVPixelBuffer?
+    private var lastFrameTime = CMTime.zero
+    private var lastEncodedTime = CMTime.invalid
+    /// `lastFrame` came while the encoder was full: it goes in once there is room.
+    private var frameWaiting = false
+    private var load = EncoderLoad()
+    /// Counts encoders, to tell a replaced one's late frames.
+    private var encoderNumber = 0
     private let forceKeyframe = OSAllocatedUnfairLock(initialState: true)
     private var starting = false
     // Adaptive quality, confined to `queue`. `fullSize` is the largest size the viewer
@@ -43,7 +51,10 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
     /// Sound is encoded on its own queue, so it never waits behind a video frame.
     private let audioQueue = DispatchQueue(label: "kvm.screen-audio", qos: .userInteractive)
     private let audioEncoder = AudioEncoder()
-    private var fps: Int { ladder.isEmpty ? 60 : ladder[level].fps }
+    /// The frame rate streamed: the rung's, or less when the encoder is too slow for it.
+    private var fps: Int { ladder.isEmpty ? 60 : fps(of: ladder[level]) }
+    private var appliedFps = 0
+    private var prefer = VideoPreference.balanced
     /// Bits per pixel per frame below which a rung looks bad (step down), and the headroom
     /// needed to step back up. Low, because a desktop is mostly static and H.264 spends
     /// almost nothing on unchanged areas.
@@ -243,9 +254,11 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
             wantsAudio = params.audio
             nativeSize = native
             fullSize = full
+            prefer = params.prefer
             ladder = ScreenHost.ladder(maxFps: max(params.fps, 1), prefer: params.prefer)
-            level = ScreenHost.pick(kbps: targetKbps, full: full, ladder: ladder, current: 0)
-            return ladder[level]
+            level = pick(current: 0)
+            appliedFps = fps
+            return Level(scale: ladder[level].scale, fps: fps)
         }
         let width = Int(full.width * start.scale) & ~1
         let height = Int(full.height * start.scale) & ~1
@@ -274,9 +287,14 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
             targetKbps = kbps
             if let encoder { applyBitrate(encoder) }
             guard fullSize != .zero else { return } // not started yet: used when it starts
-            let next = ScreenHost.pick(kbps: kbps, full: fullSize, ladder: ladder, current: level)
-            if next != level { change(to: next) }
+            retune()
         }
+    }
+
+    /// On `queue`: the bitrate or the encoder's budget changed: stream what fits them now.
+    private func retune() {
+        let next = pick(current: level)
+        if next != level || fps != appliedFps { change(to: next) }
     }
 
     /// The display's size scaled down to fit the viewer's maximum, never up.
@@ -310,21 +328,37 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         }
         wantsAudio = params.audio // applied with the capture settings below
         fullSize = ScreenHost.fit(nativeSize, params)
+        prefer = params.prefer
         ladder = ScreenHost.ladder(maxFps: max(params.fps, 1), prefer: params.prefer)
-        let next = ScreenHost.pick(kbps: targetKbps, full: fullSize, ladder: ladder, current: 0)
+        let next = pick(current: 0)
         Log.info("viewer settings: up to \(params.maxWidth)x\(params.maxHeight) @ \(params.fps) fps, \(params.bitrateKbps) kbit/s, prefer \(params.prefer)")
         change(to: next)
         forceKeyframe.withLock { $0 = true }
     }
 
-    /// The best rung the bitrate can sustain, with hysteresis between rungs.
-    private static func pick(kbps: Int, full: CGSize, ladder: [Level], current: Int) -> Int {
+    /// The best rung the bitrate and the encoder can sustain, with hysteresis between rungs.
+    private func pick(current: Int) -> Int {
+        // Below this, a smaller picture is better than fewer frames.
+        let slowest = switch prefer {
+        case .balanced: 24
+        case .resolution: 15
+        case .frameRate: 45
+        }
         for (i, rung) in ladder.enumerated() {
-            let bpp = Double(kbps) * 1000 / Double(rung.fps) / (full.width * rung.scale * full.height * rung.scale)
-            let needed = i < current ? upBitsPerPixel : minBitsPerPixel
-            if bpp >= needed || i == ladder.count - 1 { return i }
+            let rate = fps(of: rung)
+            let bpp = Double(targetKbps) * 1000 / Double(rate) / pixels(of: rung)
+            let needed = i < current ? ScreenHost.upBitsPerPixel : ScreenHost.minBitsPerPixel
+            if (bpp >= needed && rate >= min(rung.fps, slowest)) || i == ladder.count - 1 { return i }
         }
         return current
+    }
+
+    private func pixels(of rung: Level) -> Double {
+        fullSize.width * rung.scale * fullSize.height * rung.scale
+    }
+
+    private func fps(of rung: Level) -> Int {
+        load.fps(upTo: rung.fps, pixels: pixels(of: rung))
     }
 
     private static func configuration(width: Int, height: Int, fps: Int, audio: Bool) -> SCStreamConfiguration {
@@ -338,7 +372,7 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         config.showsCursor = true
-        config.queueDepth = 4
+        config.queueDepth = 5 // two being encoded, the last one kept, and room for the next
         return config
     }
 
@@ -350,6 +384,8 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         let height = Int(fullSize.height * rung.scale) & ~1
         let resize = CGSize(width: width, height: height) != encoderSize
         level = next
+        let fps = self.fps
+        appliedFps = fps
         if resize {
             guard let newEncoder = try? makeEncoder(width: width, height: height) else { return }
             if let encoder { VTCompressionSessionInvalidate(encoder) }
@@ -358,10 +394,10 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
             lastFrame = nil
             forceKeyframe.withLock { $0 = true }
         } else if let encoder {
-            VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: rung.fps as CFNumber)
+            VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: fps as CFNumber)
         }
-        Log.info("screen sharing quality -> \(width)x\(height) @ \(rung.fps) fps for \(targetKbps) kbit/s")
-        let config = ScreenHost.configuration(width: width, height: height, fps: rung.fps, audio: wantsAudio)
+        Log.info("screen sharing quality -> \(width)x\(height) @ \(fps) fps for \(targetKbps) kbit/s\(fps < rung.fps ? " (as fast as this Mac encodes)" : "")")
+        let config = ScreenHost.configuration(width: width, height: height, fps: fps, audio: wantsAudio)
         DispatchQueue.main.async { [self] in
             stream?.updateConfiguration(config) { error in
                 if let error { Log.warn("changing capture settings: \(error)") }
@@ -418,6 +454,9 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         }
         applyBitrate(session)
         VTCompressionSessionPrepareToEncodeFrames(session)
+        encoderNumber += 1
+        load.encoderReplaced()
+        frameWaiting = false
         return session
     }
 
@@ -449,9 +488,11 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
             nativeSize = native
             fullSize = full
             grabbedDisplay = id
+            prefer = params.prefer
             ladder = ScreenHost.ladder(maxFps: 10, prefer: params.prefer)
-            level = ScreenHost.pick(kbps: targetKbps, full: full, ladder: ladder, current: 0)
-            return ladder[level]
+            level = pick(current: 0)
+            appliedFps = fps
+            return Level(scale: ladder[level].scale, fps: fps)
         }
         let width = Int(full.width * start.scale) & ~1
         let height = Int(full.height * start.scale) & ~1
@@ -487,8 +528,7 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
             drawPointer(in: context, width: width, height: height)
         }
         CVPixelBufferUnlockBaseAddress(buffer, [])
-        lastFrame = buffer
-        encode(buffer, at: CMClockGetTime(CMClockGetHostTimeClock()))
+        take(buffer, at: CMClockGetTime(CMClockGetHostTimeClock()))
     }
 
     /// A grab has no pointer: draw an arrow where it is.
@@ -529,8 +569,14 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
            let raw = info[.status] as? Int, SCFrameStatus(rawValue: raw) != .complete {
             return
         }
+        take(frame, at: sampleBuffer.presentationTimeStamp)
+    }
+
+    /// A newly captured frame.
+    private func take(_ frame: CVPixelBuffer, at time: CMTime) {
         lastFrame = frame
-        encode(frame, at: sampleBuffer.presentationTimeStamp)
+        lastFrameTime = time
+        encode(frame, at: time, new: true)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -538,7 +584,8 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         DispatchQueue.main.async { self.stop() }
     }
 
-    private func encode(_ frame: CVPixelBuffer, at time: CMTime) {
+    /// `new`: just captured, not one encoded again or late.
+    private func encode(_ frame: CVPixelBuffer, at time: CMTime, new: Bool = false) {
         guard let encoder else { return }
         // Link busy: skip this frame before encoding, so the next can still build on the
         // last one sent (an encoded frame refused later would force a large keyframe).
@@ -546,18 +593,44 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         // During a resolution change, frames of the old size are still in flight.
         guard CVPixelBufferGetWidth(frame) == Int(encoderSize.width),
               CVPixelBufferGetHeight(frame) == Int(encoderSize.height) else { return }
+        // Counted only here: a frame skipped for the link says nothing about the encoder.
+        if new, load.captured(pixels: encoderSize.width * encoderSize.height, fps: fps, now: CACurrentMediaTime()) {
+            retune()
+            guard encoder === self.encoder else { return } // a new size: this frame no longer fits
+        }
+        // Encoder behind: keep only the newest frame for when it has room (see `EncoderLoad`).
+        guard load.hasRoom(now: CACurrentMediaTime()) else {
+            frameWaiting = true
+            return
+        }
+        frameWaiting = false
         let key = forceKeyframe.withLock { k -> Bool in
             defer { k = false }
             return k
         }
         let options = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary : nil
-        VTCompressionSessionEncodeFrame(
+        load.began(now: CACurrentMediaTime())
+        // Always later than the one before, also for a frame encoded again.
+        let time = lastEncodedTime.isValid ? max(time, lastEncodedTime + CMTime(value: 1, timescale: 1000)) : time
+        lastEncodedTime = time
+        let number = encoderNumber
+        let status = VTCompressionSessionEncodeFrame(
             encoder, imageBuffer: frame, presentationTimeStamp: time, duration: .invalid,
             frameProperties: options, infoFlagsOut: nil
         ) { [weak self] status, _, sample in
-            guard status == noErr, let sample, let self else { return }
+            guard let self else { return }
+            queue.async { self.encoderFinished(number) }
+            guard status == noErr, let sample else { return }
             self.send(sample)
         }
+        if status != noErr { load.finished() } // the handler isn't called then
+    }
+
+    /// On `queue`: a frame left encoder `number`.
+    private func encoderFinished(_ number: Int) {
+        guard number == encoderNumber else { return }
+        load.finished()
+        if frameWaiting, let lastFrame { encode(lastFrame, at: lastFrameTime) }
     }
 
     private func send(_ sample: CMSampleBuffer) {
