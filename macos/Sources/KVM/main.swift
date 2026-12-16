@@ -37,7 +37,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Log.info("KVM \(version) started: accessibility=\(Permissions.accessibility) inputMonitoring=\(Permissions.inputMonitoring)")
         Permissions.resetStaleGrants()
         Updates.shared.start()
-        LoginWindowAccess.refreshIfStale()
         controller = Controller(core: core)
         remotes = RemoteHost(core: Core(remotesOf: core))
         menu = StatusMenu(controller: controller, awdl: awdl, openSettings: { [unowned self] in showSettings() })
@@ -45,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         pairing = Pairing(controller: controller, remotes: remotes)
 
         startCaptureWhenPermitted()
+        LoginWindowAccess.refreshIfStale()
         if controller.state.links.isEmpty || !controller.state.tapRunning {
             showSettings()
         }
@@ -99,6 +99,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        LoginWindowAccess.cancelRefresh()
         awdl.stop()
         remotes?.stop()
         controller?.shutdown()

@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import os
 
 /// Pauses AWDL (AirDrop's Wi-Fi channel hopping, the source of 80-100 ms lag spikes) while
 /// the computers are connected, through a root helper daemon installed once with an admin
@@ -188,17 +189,60 @@ final class Awdl {
 
 /// Root operations behind the standard macOS admin password prompt, and code identity.
 enum Admin {
-    /// Runs a shell command as root after the standard macOS admin password prompt.
+    /// Runs a shell command as root after the standard macOS admin password prompt. Main
+    /// thread (NSAppleScript), which it blocks while the prompt is up.
     static func run(_ command: String) throws {
-        let escaped = command
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
         var error: NSDictionary?
-        NSAppleScript(source: "do shell script \"\(escaped)\" with administrator privileges")?
+        NSAppleScript(source: "do shell script \(literal(command)) with administrator privileges")?
             .executeAndReturnError(&error)
         if let error {
             throw CoreError(description: error[NSAppleScript.errorMessage] as? String ?? "\(error)")
         }
+    }
+
+    /// Like `run`, for any thread but the main one, and can be cancelled: the prompt belongs
+    /// to a separate osascript process.
+    final class Prompt {
+        private let message: String
+        private let process = Process()
+        private let state = OSAllocatedUnfairLock(initialState: (started: false, cancelled: false))
+
+        init(_ message: String) { self.message = message }
+
+        /// Once only. Blocks until the command is done, or the prompt was dismissed.
+        func run(_ command: String) throws {
+            let errors = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            process.arguments = ["-e", "do shell script \(literal(command)) with prompt \(literal(message)) "
+                + "with administrator privileges"]
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = errors
+            try state.withLockUnchecked {
+                if $0.cancelled { throw CoreError(description: "cancelled") }
+                try process.run()
+                $0.started = true
+            }
+            let output = errors.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationReason == .exit, process.terminationStatus == 0 else {
+                let text = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                throw CoreError(description: text.isEmpty ? "cancelled" : text)
+            }
+        }
+
+        /// Any thread.
+        func cancel() {
+            state.withLockUnchecked {
+                $0.cancelled = true
+                if $0.started, process.isRunning { process.terminate() }
+            }
+        }
+    }
+
+    /// An AppleScript string.
+    private static func literal(_ s: String) -> String {
+        "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
     static func quote(_ s: String) -> String {

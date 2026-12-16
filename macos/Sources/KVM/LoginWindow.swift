@@ -49,8 +49,9 @@ enum LoginWindowAccess {
         return requirement
     }
 
-    /// Installs (or updates) the agent: asks for the admin password. Main thread.
-    static func install() throws {
+    /// Installs (or updates) the agent: asks for the admin password, with `runAsRoot`. On the
+    /// main thread unless `runAsRoot` can run elsewhere.
+    static func install(runAsRoot: (String) throws -> Void = { try Admin.run($0) }) throws {
         let bundle = Bundle.main.bundlePath
         writePeers(Settings.peers.map(\.id))
         let plist: [String: Any] = [
@@ -68,7 +69,7 @@ enum LoginWindowAccess {
         }
         // As with the AWDL helper: what root runs is first copied where only root can
         // change it, then checked there.
-        try Admin.run([
+        try runAsRoot([
             "/bin/mkdir -p \(Admin.quote(installDir))",
             "/usr/sbin/chown root:wheel \(Admin.quote(installDir))",
             // Readable by everyone: the app, as the user, checks the installed copy (isCurrent).
@@ -89,21 +90,40 @@ enum LoginWindowAccess {
     }
 
     static func uninstall() throws {
+        cancelRefresh() // or answering its prompt later would install the agent again
         try Admin.run("/bin/rm -rf \(Admin.quote(plistPath)) \(Admin.quote(installDir))")
         Settings.loginWindowAccess = false
         Log.info("login window helper removed")
     }
 
+    /// The password prompt of a refresh, while it is up. Main thread.
+    private static var refreshPrompt: Admin.Prompt?
+
     /// At launch: an update brought new code, so the installed copy is refreshed (asks for
-    /// the password again). Main thread.
+    /// the password again). Returns right away: the password may have to be typed from a
+    /// paired computer, so KVM must be connected and working meanwhile. Main thread.
     static func refreshIfStale() {
         writePeers(Settings.peers.map(\.id))
-        guard Settings.loginWindowAccess, !isCurrent else { return }
-        do {
-            try install()
-        } catch {
-            Log.warn("updating the login window helper: \(error)")
+        guard refreshPrompt == nil, Settings.loginWindowAccess, !isCurrent else { return }
+        let prompt = Admin.Prompt("KVM was updated and needs to update its login window helper.")
+        refreshPrompt = prompt
+        Log.info("login window helper is out of date, asking for the admin password")
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try install(runAsRoot: prompt.run)
+            } catch {
+                Log.warn("updating the login window helper: \(error)")
+            }
+            DispatchQueue.main.async {
+                if refreshPrompt === prompt { refreshPrompt = nil }
+            }
         }
+    }
+
+    /// Takes down the password prompt of a refresh, if it is up. Main thread.
+    static func cancelRefresh() {
+        refreshPrompt?.cancel()
+        refreshPrompt = nil
     }
 }
 
