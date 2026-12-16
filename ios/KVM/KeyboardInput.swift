@@ -57,9 +57,10 @@ final class KeyboardInputView: UIView, UITextInput {
     /// The on-screen keyboard was put away.
     var onResign: (() -> Void)?
 
-    private var sticky: Set<UInt16> = []
+    private var sticky: Set<UInt16> = [] {
+        didSet { bar.sticky = sticky }
+    }
     weak var inputDelegate: UITextInputDelegate?
-    private var modifierButtons: [UInt16: UIButton] = [:]
 
     // UITextInputTraits: plain keys, no help from iOS.
     var autocorrectionType: UITextAutocorrectionType = .no
@@ -69,6 +70,7 @@ final class KeyboardInputView: UIView, UITextInput {
     var smartDashesType: UITextSmartDashesType = .no
     var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
     var keyboardType: UIKeyboardType = .default
+    var keyboardAppearance: UIKeyboardAppearance = .dark // like the screen around it
     var inlinePredictionType: UITextInlinePredictionType = .no
 
     override var canBecomeFirstResponder: Bool { true }
@@ -101,19 +103,13 @@ final class KeyboardInputView: UIView, UITextInput {
     /// Sends `usage` with the sticky modifiers (then releases them, like iOS's shift).
     private func press(_ usage: UInt16, extra: [UInt16] = []) {
         onKey?(usage, Array(sticky.union(extra)).sorted())
-        if !sticky.isEmpty {
-            sticky.removeAll()
-            updateModifierButtons()
-        }
+        if !sticky.isEmpty { sticky.removeAll() }
     }
 
     /// The sticky modifiers for a click (like ⌘-click), released here like after a key.
     func takeStickyModifiers() -> [UInt16] {
         let modifiers = sticky.sorted()
-        if !sticky.isEmpty {
-            sticky.removeAll()
-            updateModifierButtons()
-        }
+        if !sticky.isEmpty { sticky.removeAll() }
         return modifiers
     }
 
@@ -136,79 +132,24 @@ final class KeyboardInputView: UIView, UITextInput {
 
     // MARK: Key bar
 
-    private lazy var bar: UIView = makeBar()
-    override var inputAccessoryView: UIView? { bar }
-
-    private func makeBar() -> UIView {
-        let bar = UIInputView(frame: CGRect(x: 0, y: 0, width: 320, height: 48), inputViewStyle: .keyboard)
-        bar.allowsSelfSizing = true
-        let keys: [(String, UInt16, Bool)] = [ // title, usage, sticky modifier
-            ("esc", HID.escape, false), ("tab", HID.tab, false),
-            ("⌃", HID.control, true), ("⌥", HID.option, true), ("⌘", HID.command, true), ("⇧", HID.shift, true),
-            ("←", HID.left, false), ("↑", HID.up, false), ("↓", HID.down, false), ("→", HID.right, false),
-        ]
-        let buttons: [UIView] = keys.map { title, usage, isModifier in
-            var config = UIButton.Configuration.gray()
-            config.title = title
-            config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 6, bottom: 6, trailing: 6)
-            let button = UIButton(configuration: config, primaryAction: UIAction { [weak self] _ in
-                guard let self else { return }
-                if isModifier {
-                    if sticky.remove(usage) == nil { sticky.insert(usage) }
-                    updateModifierButtons()
-                } else {
-                    press(usage)
-                }
-            })
-            if isModifier { modifierButtons[usage] = button }
-            button.widthAnchor.constraint(greaterThanOrEqualToConstant: 52).isActive = true
-            return button
+    private lazy var bar: KeyBar = {
+        let bar = KeyBar()
+        bar.onKey = { [weak self] in self?.press($0) }
+        bar.onModifier = { [weak self] usage in
+            guard let self else { return }
+            if sticky.remove(usage) == nil { sticky.insert(usage) }
         }
-        var hideConfig = UIButton.Configuration.plain()
-        hideConfig.image = UIImage(systemName: "keyboard.chevron.compact.down")
-        let hide = UIButton(configuration: hideConfig, primaryAction: UIAction { [weak self] _ in
-            _ = self?.resignFirstResponder()
-        })
-        hide.translatesAutoresizingMaskIntoConstraints = false
-        let stack = UIStackView(arrangedSubviews: buttons)
-        stack.axis = .horizontal
-        stack.distribution = .fillEqually
-        stack.spacing = 6
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        // Keys scroll sideways when they don't fit, and spread out when they do; the hide
-        // button stays put.
-        let scroller = UIScrollView()
-        scroller.showsHorizontalScrollIndicator = false
-        scroller.translatesAutoresizingMaskIntoConstraints = false
-        scroller.addSubview(stack)
-        bar.addSubview(scroller)
-        bar.addSubview(hide)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: scroller.contentLayoutGuide.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: scroller.contentLayoutGuide.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: scroller.contentLayoutGuide.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: scroller.contentLayoutGuide.bottomAnchor),
-            stack.heightAnchor.constraint(equalTo: scroller.frameLayoutGuide.heightAnchor),
-            stack.widthAnchor.constraint(greaterThanOrEqualTo: scroller.frameLayoutGuide.widthAnchor),
-            scroller.leadingAnchor.constraint(equalTo: bar.layoutMarginsGuide.leadingAnchor),
-            scroller.topAnchor.constraint(equalTo: bar.topAnchor, constant: 4),
-            scroller.bottomAnchor.constraint(equalTo: bar.bottomAnchor, constant: -4),
-            hide.leadingAnchor.constraint(equalTo: scroller.trailingAnchor, constant: 4),
-            hide.trailingAnchor.constraint(equalTo: bar.layoutMarginsGuide.trailingAnchor),
-            hide.centerYAnchor.constraint(equalTo: scroller.centerYAnchor),
-            bar.heightAnchor.constraint(equalToConstant: 48),
-        ])
+        // The modifiers stay for the whole touch, so ⌥ and a held arrow goes on word by word.
+        bar.onArrow = { [weak self] usage, first in
+            guard let self else { return }
+            if first { arrowModifiers = takeStickyModifiers() }
+            onKey?(usage, arrowModifiers)
+        }
+        bar.onHide = { [weak self] in _ = self?.resignFirstResponder() }
         return bar
-    }
-
-    private func updateModifierButtons() {
-        for (usage, button) in modifierButtons {
-            var config: UIButton.Configuration = sticky.contains(usage) ? .filled() : .gray()
-            config.title = button.configuration?.title
-            config.contentInsets = button.configuration?.contentInsets ?? .zero
-            button.configuration = config
-        }
-    }
+    }()
+    private var arrowModifiers: [UInt16] = []
+    override var inputAccessoryView: UIView? { bar }
 }
 
 /// The on-screen keyboard only repeats a held delete for a view that is a text document

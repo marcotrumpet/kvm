@@ -80,6 +80,11 @@ final class RemoteViewController: UIViewController {
     /// How much of the view the on-screen keyboard covers, from the bottom.
     private var keyboardHeight: CGFloat = 0
     private var laidOutSize = CGSize.zero
+    /// Typing on a small screen: the bar is away and the picture is zoomed in on the
+    /// computer's pointer. The zoom to go back to afterwards.
+    private var typing = false
+    private var zoomBeforeTyping: (scale: CGFloat, offset: CGPoint) = (1, .zero)
+    private var statusCenter: NSLayoutConstraint!
     /// The zoom the current stream's resolution was asked for.
     private var streamZoom: CGFloat = 1
 
@@ -137,9 +142,10 @@ final class RemoteViewController: UIViewController {
 
         setUpBar()
         setUpGestures()
+        statusCenter = status.centerYAnchor.constraint(equalTo: view.centerYAnchor)
         NSLayoutConstraint.activate([
             status.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            status.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            statusCenter,
             status.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -48),
         ])
 
@@ -178,6 +184,7 @@ final class RemoteViewController: UIViewController {
         let height = docked ? max(view.bounds.maxY - frame.minY, 0) : 0
         guard height != keyboardHeight else { return }
         keyboardHeight = height
+        statusCenter.constant = -height / 2
         if height > 0, keyboard.isFirstResponder { showTip(.keyboard) }
         let duration = note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0.25
         view.setNeedsLayout()
@@ -209,13 +216,34 @@ final class RemoteViewController: UIViewController {
         super.viewDidLayoutSubviews()
         // Laid out by bounds and center, which a zoom transform leaves alone; above the
         // on-screen keyboard, so it doesn't cover the picture.
-        let area = CGRect(x: 0, y: 0, width: view.bounds.width, height: max(view.bounds.height - keyboardHeight, 1))
-        if videoView.bounds.size != area.size {
-            videoView.bounds = CGRect(origin: .zero, size: area.size)
-            if view.bounds.size != laidOutSize { resetZoom() } else { setZoom(zoom, offset: zoomOffset) }
-            laidOutSize = view.bounds.size
+        let wasTyping = typing
+        typing = typingFits
+        // Zoomed in while typing, the picture's top can come down clear of the camera.
+        let top = typing ? view.safeAreaInsets.top : 0
+        let area = CGRect(x: 0, y: top, width: view.bounds.width, height: max(view.bounds.height - keyboardHeight - top, 1))
+        if typing != wasTyping {
+            barBackground.alpha = typing ? 0 : 1 // animates along with the keyboard
+            if typing { zoomBeforeTyping = (zoom, zoomOffset) }
         }
         videoView.center = CGPoint(x: area.midX, y: area.midY)
+        if videoView.bounds.size != area.size || typing != wasTyping {
+            let turned = view.bounds.size != laidOutSize
+            videoView.bounds = CGRect(origin: .zero, size: area.size)
+            laidOutSize = view.bounds.size
+            if turned {
+                zoomBeforeTyping = (1, .zero)
+                resetZoom()
+            }
+            if typing, turned || !wasTyping {
+                zoomForTyping()
+            } else if wasTyping, !typing {
+                setZoom(zoomBeforeTyping.scale, offset: zoomBeforeTyping.offset)
+                updateStreamZoom()
+            } else {
+                setZoom(zoom, offset: zoomOffset)
+                if typing { followPointer() }
+            }
+        }
         // Ask for a stream matching the new shape after a rotation, not for every pixel.
         guard screenOn, let last = requestedSize else { return }
         let now = pixelSize
@@ -288,6 +316,43 @@ final class RemoteViewController: UIViewController {
         setZoom(1, offset: .zero)
     }
 
+    /// Whether to make room for typing: the on-screen keyboard is up (not just the key bar,
+    /// with a hardware keyboard) in a window the size of an iPhone, either way up.
+    private var typingFits: Bool {
+        keyboardHeight > 150 && keyboard.isFirstResponder
+            && (view.bounds.width < KeyBar.compactWidth || view.bounds.height < 500)
+    }
+
+    /// Zooms in on the computer's pointer: enough to cover the space above the keyboard, and
+    /// for text to be readable (a point of the computer's at least 0.65 of one here).
+    private func zoomForTyping() {
+        let r = videoView.pictureRect
+        guard screenOn, r.width > 0, r.height > 0, let p = model.pointer else { return }
+        let cover = max(videoView.bounds.width / r.width, videoView.bounds.height / r.height)
+        let readable = (model.shownDisplay?.bounds?.width ?? 0) * 0.65 / r.width
+        let scale = min(max(zoom, cover, readable), 5)
+        setZoom(scale, offset: CGPoint(x: (0.5 - p.x) * r.width * scale, y: (0.5 - p.y) * r.height * scale))
+        updateStreamZoom()
+    }
+
+    /// While typing, pans the picture just enough to keep the computer's pointer away from
+    /// its edges.
+    private func followPointer() {
+        guard typing, zoom > 1, let p = model.pointer else { return }
+        let r = videoView.pictureRect
+        let x = (p.x - 0.5) * r.width * zoom + zoomOffset.x, y = (p.y - 0.5) * r.height * zoom + zoomOffset.y
+        let maxX = videoView.bounds.width * 0.3, maxY = videoView.bounds.height * 0.3
+        let dx = x - min(max(x, -maxX), maxX), dy = y - min(max(y, -maxY), maxY)
+        if dx != 0 || dy != 0 { setZoom(zoom, offset: CGPoint(x: zoomOffset.x - dx, y: zoomOffset.y - dy)) }
+    }
+
+    /// Relative motion, from a finger or a mouse.
+    private func movePointer(_ dx: CGFloat, _ dy: CGFloat) {
+        guard dx != 0 || dy != 0 else { return }
+        model.movePointer(dx: Int64(dx), dy: Int64(dy))
+        followPointer()
+    }
+
     /// After a pinch: ask for a stream to match the zoom, when it changed enough to matter.
     private func updateStreamZoom() {
         guard fitHost != .extend else { return }
@@ -311,13 +376,19 @@ final class RemoteViewController: UIViewController {
             let size = CGSize(width: CGFloat(dims.width), height: CGFloat(dims.height))
             // Another display or shape, not just a sharper stream: start from the whole picture.
             let old = videoView.videoSize
+            var reshaped = false
             if old.height == 0 { showTip(.screen) }
             if old.height == 0 || abs(size.width / size.height - old.width / old.height) > 0.01 {
                 let wasZoomed = streamZoom != 1
                 resetZoom()
                 if wasZoomed { startVideo() }
+                reshaped = true
             }
             videoView.videoSize = size
+            if reshaped, typing {
+                zoomBeforeTyping = (1, .zero)
+                zoomForTyping()
+            }
             updateStatus()
         }
         renderer.enqueue(sample)
@@ -446,21 +517,10 @@ final class RemoteViewController: UIViewController {
         let tips = UIMenu(title: "Tips", image: UIImage(systemName: "lightbulb"), children: Tip.allCases.map { tip in
             UIAction(title: tip.title) { [weak self] _ in self?.showTip(tip, again: true) }
         })
-        var macButtons: [UIView]
-        if traitCollection.userInterfaceIdiom == .pad {
-            macButtons = actions.map { button($0.symbol, $0.title, action: $0.run) }
-            let help = button("lightbulb", "Tips") {}
-            help.menu = tips
-            help.showsMenuAsPrimaryAction = true
-            macButtons.append(help)
-        } else { // narrow: one menu, tips included
-            let menu = button("square.grid.2x2", "Mac actions and tips") {}
-            menu.menu = UIMenu(children: actions.map { a in
-                UIAction(title: a.title, image: UIImage(systemName: a.symbol)) { _ in a.run() }
-            } + [tips])
-            menu.showsMenuAsPrimaryAction = true
-            macButtons = [menu]
-        }
+        let help = button("lightbulb", "Tips") {}
+        help.menu = tips
+        help.showsMenuAsPrimaryAction = true
+        let macButtons = actions.map { button($0.symbol, $0.title, action: $0.run) } + [help]
 
         barButtons = [close, keys, modeButton, screen, viewOnlyButton, fitButton, resolutionButton, soundButton, micButton, displayButton, clipboard] + macButtons + [info]
         bar.addArrangedSubviews(barButtons)
@@ -580,7 +640,7 @@ final class RemoteViewController: UIViewController {
         view.addSubview(hint)
         NSLayoutConstraint.activate([
             hint.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            hint.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -24),
+            hint.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -max(keyboardHeight, view.safeAreaInsets.bottom) - 24),
             hint.heightAnchor.constraint(equalToConstant: 34),
         ])
         UIView.animate(withDuration: 0.3, delay: 1.8, options: []) { hint.alpha = 0 } completion: { _ in hint.removeFromSuperview() }
@@ -785,14 +845,15 @@ final class RemoteViewController: UIViewController {
         let x = d.x * gain + motionRemainder.x, y = d.y * gain + motionRemainder.y
         let (ix, iy) = (x.rounded(.towardZero), y.rounded(.towardZero))
         motionRemainder = CGPoint(x: x - ix, y: y - iy)
-        if ix != 0 || iy != 0 { core?.sendMotion(dx: Int64(ix), dy: Int64(iy)) }
+        movePointer(ix, iy)
     }
 
     @objc private func scroll(_ g: UIPanGestureRecognizer) {
         if g.state == .began { transformed = false }
         let fingers = !g.allowedTouchTypes.isEmpty
-        // Zoomed in, two fingers pan the picture instead of scrolling the computer.
-        if fingers, zooming || zoom > 1 {
+        // Zoomed in, two fingers pan the picture instead of scrolling the computer. Not while
+        // typing with the trackpad: the picture follows the pointer then.
+        if fingers, zooming || (zoom > 1 && !(typing && !touchMode)) {
             transformed = true
             if !zooming {
                 let t = g.translation(in: view)
@@ -1020,7 +1081,7 @@ final class RemoteViewController: UIViewController {
 
     private func point(at p: CGPoint) {
         guard let f = fraction(at: p) else { return }
-        core?.pointerAbs(x: f.x, y: f.y, display: model.selectedDisplay)
+        model.point(at: f)
     }
 
     // MARK: Keys
@@ -1175,7 +1236,7 @@ final class RemoteViewController: UIViewController {
             let x = d.x * gain + mouseRemainder.x, y = d.y * gain + mouseRemainder.y
             let (ix, iy) = (x.rounded(.towardZero), y.rounded(.towardZero))
             mouseRemainder = CGPoint(x: x - ix, y: y - iy)
-            if ix != 0 || iy != 0 { core?.sendMotion(dx: Int64(ix), dy: Int64(iy)) }
+            movePointer(ix, iy)
         }
         let button = { [weak self] (b: Int, pressed: Bool) in
             // A release always goes through, so nothing stays held if the lock ends mid-click.
@@ -1265,11 +1326,11 @@ enum Tip: String, CaseIterable {
         case .screen where UIDevice.current.userInterfaceIdiom == .pad: // iPadOS keeps three fingers
             "Pinch to zoom in on the picture; zoomed in, drag with two fingers to look around. Mission Control, App Exposé and Spaces are buttons up here."
         case .screen:
-            "Pinch to zoom in on the picture; zoomed in, drag with two fingers to look around. Swipe three fingers up for Mission Control, down for App Exposé, sideways to switch Spaces."
+            "Pinch to zoom in on the picture; zoomed in, drag with two fingers to look around. Swipe three fingers up for Mission Control, down for App Exposé, sideways to switch Spaces, or use the buttons up here."
         case .displays:
             "Push the pointer past the left or right edge of the picture to go to the next display, or pick one with the display button."
         case .keyboard:
-            "The bar above the keys has esc, tab and arrows. For a shortcut like ⌘C, tap ⌘, then C."
+            "The bar above the keys has esc, tab and arrows. On a small screen the arrows are one key: drag it the way you want to go, and hold to keep going. Tap ⌘ for copy, paste and more, or ⌘ then any key."
         case .bar:
             "The buttons up here switch between trackpad and touch, show the screen, fit the computer's screen to this one (or add this as an extra screen), turn its sound on or off and send your clipboard. You can find these tips again under Tips."
         }

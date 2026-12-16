@@ -39,8 +39,18 @@ final class AppModel: ObservableObject {
             p.display = selectedDisplay
             requestVideo(p)
             confineToViewedDisplay()
+            if !followingPointer { forgetPointer() }
+            placePointer()
         }
     }
+    /// Where the computer's pointer is on the display shown, as fractions of it; nil while
+    /// unknown. The computer doesn't say, so it is put somewhere known when its screen first
+    /// shows, then followed by what is sent (its displays' sizes are in the same points).
+    private(set) var pointer: CGPoint?
+    /// The display's place when the pointer was last put on it.
+    private var pointerBounds: CGRect?
+    /// `selectedDisplay` is changing because the pointer went there.
+    private var followingPointer = false
 
     let core: Core?
     let startError: String?
@@ -154,6 +164,7 @@ final class AppModel: ObservableObject {
         resetLink(to: .idle)
         videoParams = nil
         selectedDisplay = 0
+        forgetPointer()
     }
 
     /// The app went to the background: iOS suspends it, so drop the link cleanly.
@@ -174,7 +185,13 @@ final class AppModel: ObservableObject {
     func setViewOnly(_ on: Bool) {
         Prefs.viewOnly = on
         guard link == .connected else { return }
-        if on { core?.leave() } else { core?.enter() }
+        if on {
+            core?.leave()
+        } else {
+            core?.enter()
+            pointerBounds = nil // it may have been moved meanwhile
+            placePointer()
+        }
     }
 
     func setMicrophone(_ on: Bool) {
@@ -199,6 +216,7 @@ final class AppModel: ObservableObject {
         direct = nil
         latencyMs = nil
         displays = []
+        pointerBounds = nil
         latency.withLock { $0.ema = 0 }
     }
 
@@ -222,8 +240,43 @@ final class AppModel: ObservableObject {
         audio.stop()
         videoParams = nil
         displays = []
+        forgetPointer() // it roams over every display now
         core?.stopVideo()
         core?.confine(display: UInt32.max, edges: 0) // without a picture, the pointer roams freely
+    }
+
+    // MARK: Pointer
+
+    /// The display viewed.
+    var shownDisplay: DisplayInfo? {
+        displays.first { selectedDisplay == 0 ? $0.main : $0.id == selectedDisplay }
+    }
+
+    /// Moves the computer's pointer by whole points of its desktop.
+    func movePointer(dx: Int64, dy: Int64) {
+        core?.sendMotion(dx: dx, dy: dy)
+        guard !Prefs.viewOnly, let p = pointer, let b = shownDisplay?.bounds, b.width > 0, b.height > 0 else { return }
+        pointer = CGPoint(x: min(max(p.x + CGFloat(dx) / b.width, 0), 1), y: min(max(p.y + CGFloat(dy) / b.height, 0), 1))
+    }
+
+    /// Puts the computer's pointer at a spot on the display shown (fractions of it).
+    func point(at p: CGPoint) {
+        core?.pointerAbs(x: p.x, y: p.y, display: selectedDisplay)
+        if !Prefs.viewOnly { pointer = p }
+    }
+
+    private func forgetPointer() {
+        pointer = nil
+        pointerBounds = nil
+    }
+
+    /// Puts the pointer where it was last known to be, or in the middle, when the display
+    /// shown is new or changed its size. Not for a computer that doesn't give its displays'
+    /// sizes in points: its pointer can't be followed.
+    private func placePointer() {
+        guard videoParams != nil, !Prefs.viewOnly, let b = shownDisplay?.bounds, b != pointerBounds else { return }
+        pointerBounds = b
+        point(at: pointer ?? CGPoint(x: 0.5, y: 0.5))
     }
 
     /// With several displays, keep the pointer on the one shown, so it can't vanish off the
@@ -248,8 +301,13 @@ final class AppModel: ObservableObject {
             return
         }
         let next = displays[j]
-        core?.pointerAbs(x: edge == 0 ? 0.99 : 0.01, y: Double(along) / 65535, display: next.id)
+        let entry = CGPoint(x: edge == 0 ? 0.99 : 0.01, y: Double(along) / 65535)
+        core?.pointerAbs(x: entry.x, y: entry.y, display: next.id)
+        pointer = entry
+        pointerBounds = next.bounds
+        followingPointer = true
         selectedDisplay = next.main ? 0 : next.id // re-requests the stream and confines
+        followingPointer = false
     }
 
     /// After a decoding failure: ask again, which starts with a keyframe.
@@ -330,6 +388,7 @@ final class AppModel: ObservableObject {
                 displays = list
                 if selectedDisplay != 0, !list.contains(where: { $0.id == selectedDisplay }) { selectedDisplay = 0 }
                 confineToViewedDisplay()
+                placePointer()
             }
         case .edgeExit(let edge, let along, _):
             DispatchQueue.main.async { self.edgeExit(edge: edge, along: along) }
