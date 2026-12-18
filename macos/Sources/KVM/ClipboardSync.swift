@@ -13,9 +13,11 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider {
     private let core: Core
     private var timer: Timer?
     private var lastChange = NSPasteboard.general.changeCount
-    /// The change count of the clipboard as we last set it from the peer, so it isn't
-    /// sent straight back.
-    private var setByPeer: Int?
+    /// The change count of the clipboard as any instance (one per paired computer) last set
+    /// it from its peer, so it isn't sent straight back, nor passed on by the others: with
+    /// three computers paired to each other it would go round between them for ever,
+    /// replacing whatever is copied meanwhile.
+    private static var setByPeer: Int?
     /// The change count of the clipboard when any instance (one per paired computer) last
     /// offered a peer's copied files on it. Other instances don't pass those on: reading
     /// them would wait for the transfer on the main thread.
@@ -68,7 +70,7 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider {
         let pasteboard = NSPasteboard.general
         guard pasteboard.changeCount != lastChange else { return }
         lastChange = pasteboard.changeCount
-        guard connected, Settings.shareClipboard, pasteboard.changeCount != setByPeer,
+        guard connected, Settings.shareClipboard, pasteboard.changeCount != ClipboardSync.setByPeer,
               pasteboard.changeCount != ClipboardSync.filesOfferedAt,
               let item = pasteboard.pasteboardItems?.first,
               Set(item.types.map(\.rawValue)).isDisjoint(with: ClipboardSync.privateTypes) else { return }
@@ -168,7 +170,7 @@ final class ClipboardSync: NSObject, NSPasteboardItemDataProvider {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.writeObjects(items)
-        setByPeer = pasteboard.changeCount
+        ClipboardSync.setByPeer = pasteboard.changeCount
         lastChange = pasteboard.changeCount
     }
 
