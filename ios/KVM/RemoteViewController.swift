@@ -51,6 +51,21 @@ final class RemoteViewController: UIViewController {
     private var sound = Prefs.sound
     private var mode = Prefs.touchMode
     private var barCollapsed = false
+    /// Where the bar was dragged to: its chevron end and its top, as fractions of the room
+    /// it has. Nil is the top right corner. In the left half its buttons open rightwards.
+    private var barPosition = Prefs.barPosition
+    private var barOnLeft = false
+    private var draggingBar = false
+    private var barDragStart = CGPoint.zero
+    private lazy var barDrag = UIPanGestureRecognizer(target: self, action: #selector(dragBar(_:)))
+    private var collapseButton: UIButton?
+    private var barTop: NSLayoutConstraint?
+    /// The bar's chevron end, from the view's left edge: one for each side it opens from.
+    private var barRightEdge: NSLayoutConstraint?
+    private var barLeftEdge: NSLayoutConstraint?
+    private var barRight: [NSLayoutConstraint] = []
+    private var barLeft: [NSLayoutConstraint] = []
+    private static let barHeight: CGFloat = 44
     /// Tips waiting to be shown, one after another, and the one on screen.
     private var tipQueue: [Tip] = []
     private weak var tipBubble: UIView?
@@ -244,6 +259,7 @@ final class RemoteViewController: UIViewController {
                 if typing { followPointer() }
             }
         }
+        if !draggingBar { placeBar() }
         // Ask for a stream matching the new shape after a rotation, not for every pixel.
         guard screenOn, let last = requestedSize else { return }
         let now = pixelSize
@@ -504,8 +520,9 @@ final class RemoteViewController: UIViewController {
                     self.updateResolutionMenu()
                 }
             }
-            collapse?.configuration?.image = UIImage(systemName: barCollapsed ? "chevron.left" : "chevron.right")
+            collapse?.configuration?.image = UIImage(systemName: chevronName)
         }, for: .primaryActionTriggered)
+        collapseButton = collapse
 
         // Mac actions that need three trackpad fingers, which iPadOS keeps for itself.
         let actions: [(title: String, symbol: String, run: () -> Void)] = [
@@ -553,17 +570,113 @@ final class RemoteViewController: UIViewController {
             bar.bottomAnchor.constraint(equalTo: barScroller.contentLayoutGuide.bottomAnchor),
             bar.heightAnchor.constraint(equalTo: barScroller.frameLayoutGuide.heightAnchor),
             fitContent,
-            barScroller.leadingAnchor.constraint(equalTo: barBackground.contentView.leadingAnchor),
             barScroller.topAnchor.constraint(equalTo: barBackground.contentView.topAnchor),
             barScroller.bottomAnchor.constraint(equalTo: barBackground.contentView.bottomAnchor),
-            barScroller.heightAnchor.constraint(equalToConstant: 44),
-            collapse.leadingAnchor.constraint(equalTo: barScroller.trailingAnchor),
-            collapse.trailingAnchor.constraint(equalTo: barBackground.contentView.trailingAnchor, constant: -2),
+            barScroller.heightAnchor.constraint(equalToConstant: Self.barHeight),
             collapse.centerYAnchor.constraint(equalTo: barBackground.contentView.centerYAnchor),
-            barBackground.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 8),
-            barBackground.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -8),
-            barBackground.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
         ])
+        // The chevron at the end the bar is held by, the buttons growing away from it.
+        let content = barBackground.contentView
+        let safe = view.safeAreaLayoutGuide
+        let top = barBackground.topAnchor.constraint(equalTo: view.topAnchor)
+        let rightEdge = barBackground.rightAnchor.constraint(equalTo: view.leftAnchor)
+        let leftEdge = barBackground.leftAnchor.constraint(equalTo: view.leftAnchor)
+        barRight = [
+            rightEdge,
+            barBackground.leftAnchor.constraint(greaterThanOrEqualTo: safe.leftAnchor, constant: 8),
+            barScroller.leftAnchor.constraint(equalTo: content.leftAnchor),
+            collapse.leftAnchor.constraint(equalTo: barScroller.rightAnchor),
+            collapse.rightAnchor.constraint(equalTo: content.rightAnchor, constant: -2),
+        ]
+        barLeft = [
+            leftEdge,
+            barBackground.rightAnchor.constraint(lessThanOrEqualTo: safe.rightAnchor, constant: -8),
+            collapse.leftAnchor.constraint(equalTo: content.leftAnchor, constant: 2),
+            barScroller.leftAnchor.constraint(equalTo: collapse.rightAnchor),
+            barScroller.rightAnchor.constraint(equalTo: content.rightAnchor),
+        ]
+        (barTop, barRightEdge, barLeftEdge) = (top, rightEdge, leftEdge)
+        top.isActive = true
+        NSLayoutConstraint.activate(barRight)
+        barDrag.delegate = self
+        barBackground.addGestureRecognizer(barDrag)
+        // A sideways swipe over buttons that don't fit scrolls them; anything else moves the bar.
+        barScroller.panGestureRecognizer.require(toFail: barDrag)
+    }
+
+    // MARK: Moving the bar
+
+    /// Points at the buttons' hiding place: the end the bar is held by.
+    private var chevronName: String { barCollapsed != barOnLeft ? "chevron.left" : "chevron.right" }
+
+    /// Where the bar may be: inside the safe area and, to stay in reach, above the keyboard.
+    private func barArea(aboveKeyboard: Bool) -> CGRect {
+        var area = view.safeAreaLayoutGuide.layoutFrame.insetBy(dx: 8, dy: 8)
+        if aboveKeyboard, keyboardHeight > 0 {
+            area.size.height = min(area.maxY, view.bounds.height - keyboardHeight - 8) - area.minY
+        }
+        area.size.width = max(area.width, 1)
+        area.size.height = max(area.height, Self.barHeight)
+        return area
+    }
+
+    /// Puts the bar where it was last dragged to, for the view's size now.
+    private func placeBar() {
+        let area = barArea(aboveKeyboard: false)
+        let position = barPosition ?? CGPoint(x: 1, y: 0)
+        setBar(edge: area.minX + position.x * area.width,
+               top: area.minY + position.y * (area.height - Self.barHeight),
+               onLeft: position.x < 0.5)
+    }
+
+    /// The bar with its chevron end at `edge` and its top at `top`, kept on screen.
+    private func setBar(edge: CGFloat, top: CGFloat, onLeft: Bool) {
+        if onLeft != barOnLeft {
+            NSLayoutConstraint.deactivate(barOnLeft ? barLeft : barRight)
+            barOnLeft = onLeft
+            NSLayoutConstraint.activate(onLeft ? barLeft : barRight)
+            bar.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 0, leading: onLeft ? 2 : 6, bottom: 0, trailing: onLeft ? 6 : 2)
+            collapseButton?.configuration?.image = UIImage(systemName: chevronName)
+        }
+        let area = barArea(aboveKeyboard: true)
+        let room = Self.barHeight // for the chevron, at least
+        let x = onLeft ? min(max(edge, area.minX), max(area.maxX - room, area.minX))
+                       : max(min(edge, area.maxX), min(area.minX + room, area.maxX))
+        let y = min(max(top, area.minY), max(area.maxY - Self.barHeight, area.minY))
+        let edgeConstraint = onLeft ? barLeftEdge : barRightEdge
+        if edgeConstraint?.constant != x { edgeConstraint?.constant = x }
+        if barTop?.constant != y { barTop?.constant = y }
+    }
+
+    @objc private func dragBar(_ g: UIPanGestureRecognizer) {
+        switch g.state {
+        case .began:
+            draggingBar = true
+            let frame = barBackground.frame
+            barDragStart = CGPoint(x: barOnLeft ? frame.minX : frame.maxX, y: frame.minY)
+        case .changed:
+            let moved = g.translation(in: view)
+            setBar(edge: barDragStart.x + moved.x, top: barDragStart.y + moved.y, onLeft: barOnLeft)
+        case .ended, .cancelled, .failed:
+            guard draggingBar else { return }
+            draggingBar = false
+            // The chevron stays where it was let go; the buttons open towards the far side.
+            let area = barArea(aboveKeyboard: false)
+            let frame = barBackground.frame
+            let half = Self.barHeight / 2
+            let chevron = barOnLeft ? frame.minX + half : frame.maxX - half
+            let edge = chevron < area.midX ? min(chevron - half, area.midX - 1) : max(chevron + half, area.midX)
+            let position = CGPoint(x: min(max((edge - area.minX) / area.width, 0), 1),
+                                   y: min(max((frame.minY - area.minY) / max(area.height - Self.barHeight, 1), 0), 1))
+            barPosition = position
+            Prefs.barPosition = position
+            UIView.animate(withDuration: 0.2) {
+                self.placeBar()
+                self.view.layoutIfNeeded()
+            }
+        default:
+            break
+        }
     }
 
     private func updateFitMenu() {
@@ -1254,6 +1367,14 @@ final class RemoteViewController: UIViewController {
 }
 
 extension RemoteViewController: UIGestureRecognizerDelegate {
+    func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
+        guard g === barDrag else { return true }
+        // Sideways over buttons that don't fit: that scrolls them.
+        let velocity = barDrag.velocity(in: view)
+        let scrolls = barScroller.contentSize.width > barScroller.bounds.width + 1
+        return !(scrolls && abs(velocity.x) > abs(velocity.y) && barScroller.bounds.contains(g.location(in: barScroller)))
+    }
+
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
         together.contains(g) && together.contains(other)
     }
@@ -1324,7 +1445,7 @@ enum Tip: String, CaseIterable {
         case .touch:
             "Tap where you want to click and drag to drag. Touch and hold to right-click, drag with two fingers to scroll."
         case .screen where UIDevice.current.userInterfaceIdiom == .pad: // iPadOS keeps three fingers
-            "Pinch to zoom in on the picture; zoomed in, drag with two fingers to look around. Mission Control, App Exposé and Spaces are buttons up here."
+            "Pinch to zoom in on the picture; zoomed in, drag with two fingers to look around. Mission Control, App Exposé and Spaces are buttons in the bar."
         case .screen:
             "Pinch to zoom in on the picture; zoomed in, drag with two fingers to look around. Swipe three fingers up for Mission Control, down for App Exposé, sideways to switch Spaces, or use the buttons up here."
         case .displays:
@@ -1332,7 +1453,7 @@ enum Tip: String, CaseIterable {
         case .keyboard:
             "The bar above the keys has esc, tab and arrows. On a small screen the arrows are one key: drag it the way you want to go, and hold to keep going. Tap ⌘ for copy, paste and more, or ⌘ then any key."
         case .bar:
-            "The buttons up here switch between trackpad and touch, show the screen, fit the computer's screen to this one (or add this as an extra screen), turn its sound on or off and send your clipboard. You can find these tips again under Tips."
+            "Drag this bar to move it out of the way. Its buttons switch between trackpad and touch, show the screen, fit the computer's screen to this one (or add this as an extra screen), turn its sound on or off and send your clipboard. You can find these tips again under Tips."
         }
     }
 }
@@ -1344,6 +1465,15 @@ enum Prefs {
     static var tipsShown: Set<String> {
         get { Set(defaults.stringArray(forKey: "tipsShown") ?? []) }
         set { defaults.set(Array(newValue), forKey: "tipsShown") }
+    }
+
+    /// Where the control bar was dragged to (see `RemoteViewController.barPosition`).
+    static var barPosition: CGPoint? {
+        get {
+            guard let v = defaults.array(forKey: "barPosition") as? [Double], v.count == 2 else { return nil }
+            return CGPoint(x: v[0], y: v[1])
+        }
+        set { defaults.set(newValue.map { [Double($0.x), Double($0.y)] }, forKey: "barPosition") }
     }
 
     static var screenOn: Bool {
