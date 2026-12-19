@@ -27,6 +27,7 @@ struct SettingsView: View {
     @State private var microphoneCurrent = Microphone.isCurrent
     @State private var microphoneError: String?
     @State private var shareClipboard = Settings.shareClipboard
+    @State private var standardResolution = Settings.sharesAtStandardResolution
     @State private var clipboardFileLimit = Settings.clipboardFileLimit
     @State private var downloadDirectory = Settings.downloadDirectory
     @State private var pauseAwdl = Settings.pauseAwdl
@@ -280,6 +281,14 @@ struct SettingsView: View {
                     }
                 }
                 Text("To send files, drop them on the KVM menu bar icon or the screen viewer, or use Send Files in the menu.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("This Mac's Screen") {
+                Toggle("Draw at standard resolution while viewed", isOn: $standardResolution)
+                    .onChange(of: standardResolution) { Settings.sharesAtStandardResolution = $0 }
+                Text("For a Mac whose graphics can't keep up: while another computer, iPhone or iPad views this Mac, its main display is drawn at a quarter of the pixels instead of Retina sharpness. Everything stays the same size; the picture is smoother and less sharp.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

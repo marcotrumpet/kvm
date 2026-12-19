@@ -18,7 +18,9 @@ real machines so far, see below), plus an iPhone and iPad app that controls a co
 - **Screen viewer**: hardware HEVC or H.264, adaptive bitrate and quality, the host's sound,
   multiple displays, full-screen 1:1, view only (just watch). The host can re-lay out its desktop to the viewer's
   size or shape, or add the viewer as an extra screen (iPad, like Sidecar), and draw
-  everything bigger or smaller while viewed (easier to tap from an iPad).
+  everything bigger or smaller while viewed (easier to tap from an iPad). A Mac whose
+  graphics can't keep up can draw at standard resolution while viewed (Settings > This Mac's
+  Screen): a quarter of the pixels, same layout.
 - **Microphone**: the controlling computer's, iPhone's or iPad's microphone becomes "KVM
   Microphone" on the controlled Mac, for calls there (a small Core Audio driver).
 - **Lock and wake**: locking either Mac locks both; switching to a sleeping Mac wakes it

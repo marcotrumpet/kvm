@@ -73,6 +73,10 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         self.core = core
         super.init()
         audioEncoder.onPayload = { [core] in core.sendAudio($0) }
+        NotificationCenter.default.addObserver(forName: Settings.sharingResolutionChanged, object: nil, queue: .main) { [weak self] _ in
+            guard let self, isSharing, let lastParams else { return }
+            start(lastParams)
+        }
     }
 
     var isSharing: Bool { stream != nil || grabber != nil }
@@ -204,7 +208,9 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
            let id = virtual.fit(to: size, shapeOnly: params.fitHost == .shape, textScale: textScale, owner: self) {
             return id
         }
-        if params.fitHost == .off, params.textSize != .standard, params.display == 0,
+        // Also at the default size, to draw a HiDPI main display at 1x while it is viewed.
+        if params.fitHost == .off, params.display == 0,
+           params.textSize != .standard || (Settings.sharesAtStandardResolution && virtual.mainIsHiDPI),
            let id = virtual.fitLikeMain(textScale: textScale, owner: self) {
             return id
         }

@@ -198,6 +198,17 @@ enum Settings {
         set { defaults.set(Int(newValue.rawValue), forKey: "viewerTextSize") }
     }
 
+    /// While this Mac's main display is viewed, draw it at 1x rather than HiDPI: a quarter
+    /// of the pixels to draw, capture and encode, for a Mac whose graphics can't keep up.
+    static var sharesAtStandardResolution: Bool {
+        get { defaults.bool(forKey: "sharesAtStandardResolution") }
+        set {
+            defaults.set(newValue, forKey: "sharesAtStandardResolution")
+            NotificationCenter.default.post(name: sharingResolutionChanged, object: nil)
+        }
+    }
+    static let sharingResolutionChanged = Notification.Name("KVMSharingResolutionChanged")
+
     /// Play the peer's sound while viewing its screen.
     static var viewerAudio: Bool {
         get { defaults.object(forKey: "viewerAudio") as? Bool ?? true }

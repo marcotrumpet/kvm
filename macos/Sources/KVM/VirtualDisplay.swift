@@ -27,6 +27,7 @@ final class VirtualDisplay {
     private var size = CGSize.zero
     private var textScale: CGFloat = 1
     private var hiDPI: Bool?
+    private var standardResolution = false
     private var backing = CGSize.zero
     private weak var owner: AnyObject?
     /// Mirrored (or an extra screen), as last asked; and a count that cancels pending retries.
@@ -42,7 +43,8 @@ final class VirtualDisplay {
     /// could not be created.
     /// `mirror`: the main display mirrors it; otherwise it is an extra screen. `textScale`
     /// draws everything that much bigger (fewer points across the same shape).
-    /// `hiDPI`: whether to draw at 2x (nil: when the display is big enough).
+    /// `hiDPI`: whether to draw at 2x (nil: when the display is big enough). With
+    /// `Settings.sharesAtStandardResolution`, the same desktop is drawn at 1x instead.
     func fit(to pixels: CGSize, shapeOnly: Bool, mirror: Bool = true, textScale: CGFloat = 1,
              hiDPI: Bool? = nil, owner: AnyObject) -> CGDirectDisplayID? {
         self.owner = owner
@@ -61,8 +63,10 @@ final class VirtualDisplay {
             Log.info("virtual display \(created.displayID) created")
         }
         guard let display else { return nil }
-        if wanted != size || textScale != self.textScale || hiDPI != self.hiDPI {
-            let (settings, pixels) = VirtualDisplay.settings(for: wanted, textScale: textScale, hiDPI: hiDPI)
+        let standard = Settings.sharesAtStandardResolution
+        if wanted != size || textScale != self.textScale || hiDPI != self.hiDPI || standard != standardResolution {
+            let (settings, pixels) = VirtualDisplay.settings(for: wanted, textScale: textScale, hiDPI: hiDPI,
+                                                             standardResolution: standard)
             guard display.apply(settings) else {
                 Log.warn("virtual display: \(Int(wanted.width))x\(Int(wanted.height)) at \(textScale)x text refused")
                 return size == .zero ? nil : display.displayID
@@ -70,6 +74,7 @@ final class VirtualDisplay {
             size = wanted
             self.textScale = textScale
             self.hiDPI = hiDPI
+            standardResolution = standard
             backing = pixels
             Log.info("virtual display -> \(Int(pixels.width))x\(Int(pixels.height)) for \(Int(wanted.width))x\(Int(wanted.height)) at \(textScale)x text")
         }
@@ -124,6 +129,11 @@ final class VirtualDisplay {
         let (points, scale) = display == nil ? VirtualDisplay.points(of: CGMainDisplayID()) : (physicalPoints, physicalScale)
         return fit(to: CGSize(width: points.width * scale, height: points.height * scale), shapeOnly: false,
                    textScale: textScale, hiDPI: scale >= 2, owner: owner)
+    }
+
+    /// Whether the physical main display draws at 2x (as it was before it mirrored ours).
+    var mainIsHiDPI: Bool {
+        (display == nil ? VirtualDisplay.points(of: CGMainDisplayID()).1 : physicalScale) >= 2
     }
 
     private static func pixelArea(of id: CGDirectDisplayID) -> CGFloat {
@@ -231,17 +241,20 @@ final class VirtualDisplay {
     /// One mode for `pixels`, and the pixels it has. HiDPI when that still leaves a usable
     /// desktop, so text is drawn at the viewer's scale rather than tiny. `textScale` divides
     /// the points: macOS draws only at 1x or 2x, so bigger text has fewer pixels (the viewer
-    /// scales the picture up) and smaller text more.
-    private static func settings(for pixels: CGSize, textScale: CGFloat, hiDPI: Bool?) -> (CGVirtualDisplaySettings, CGSize) {
+    /// scales the picture up) and smaller text more. `standardResolution`: the same points,
+    /// drawn at 1x (a quarter of the pixels of a HiDPI mode; the viewer scales them up).
+    private static func settings(for pixels: CGSize, textScale: CGFloat, hiDPI: Bool?,
+                                 standardResolution: Bool) -> (CGVirtualDisplaySettings, CGSize) {
         let hiDPI = hiDPI ?? (min(pixels.width, pixels.height) >= 1080)
         let scale: CGFloat = hiDPI ? 2 : 1
         let limit = CGFloat(maxPixels) / scale
         func points(_ v: CGFloat) -> CGFloat { CGFloat(Int(min(v / scale / textScale, limit)) & ~1) }
         let width = points(pixels.width), height = points(pixels.height)
+        let drawn: CGFloat = standardResolution ? 1 : scale
         let settings = CGVirtualDisplaySettings()
-        settings.hiDPI = hiDPI ? 1 : 0
+        settings.hiDPI = drawn == 2 ? 1 : 0
         settings.modes = [CGVirtualDisplayMode(width: UInt(width), height: UInt(height), refreshRate: 60)]
-        return (settings, CGSize(width: width * scale, height: height * scale))
+        return (settings, CGSize(width: width * drawn, height: height * drawn))
     }
 
     /// Multiples of 4 (even in pixels and in HiDPI points), within what the display accepts.
