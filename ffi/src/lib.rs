@@ -728,6 +728,13 @@ pub unsafe extern "C" fn kvm_send_lock(node: *const KvmNode) {
     with_link(node, Link::send_lock)
 }
 
+/// The user wants the peer now: if it didn't answer and this machine is waiting before
+/// trying it again, try at once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kvm_retry(node: *const KvmNode) {
+    with_link(node, Link::retry_now)
+}
+
 /// Tells the peer this machine's MAC address (6 bytes), for `kvm_wake` later.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kvm_send_wake_address(node: *const KvmNode, mac: *const u8) {

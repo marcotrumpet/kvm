@@ -463,7 +463,7 @@ final class PeerLink {
 
     /// Opens the window with the peer's screen. Main thread only.
     func viewPeerScreen() {
-        guard state.connected else { NSSound.beep(); return }
+        guard state.connected else { core.retryNow(); NSSound.beep(); return }
         let back = state.config.hotkey.map { "\($0.display) to return" } ?? "move out of the picture to return"
         viewer.show(title: "\(name) — click to control, \(back)")
         state.viewingPeer = true
@@ -572,6 +572,7 @@ final class PeerLink {
     /// Any thread.
     func controlPeer() {
         guard core.isConnected else {
+            core.retryNow()
             // Asleep, perhaps: try waking it (it connects back once it is up).
             if Settings.wakePeer, let mac = config.withLock({ $0.wakeAddress }), Core.wake(mac: mac) {
                 Log.info("\(id.prefix(8)) not connected: sent it a wake-on-LAN packet")

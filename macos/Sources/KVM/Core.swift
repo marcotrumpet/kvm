@@ -404,6 +404,9 @@ final class Core {
     @discardableResult
     func takeBack() -> Bool { kvm_take_back(node) }
 
+    /// Not connected: try the peer now rather than after the wait between attempts.
+    func retryNow() { kvm_retry(node) }
+
     /// Sends a Wake-on-LAN packet for `mac` on this network.
     @discardableResult
     static func wake(mac: Data) -> Bool {

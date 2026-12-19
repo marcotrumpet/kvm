@@ -145,6 +145,7 @@ void kvm_send_lock(const KvmNode *node);
 void kvm_send_wake_address(const KvmNode *node, const uint8_t *mac); // 6 bytes
 bool kvm_take_back(const KvmNode *node);
 bool kvm_wake(const uint8_t *mac); // Wake-on-LAN broadcast on this network
+void kvm_retry(const KvmNode *node); // not connected: try the peer now, not after the wait between attempts
 
 // Clipboard and files.
 void kvm_send_clipboard(const KvmNode *node, const uint8_t *data, size_t len); // copies data

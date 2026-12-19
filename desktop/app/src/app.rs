@@ -415,6 +415,7 @@ impl App {
     fn control_peer(&self) {
         let Some(link) = self.link() else { return };
         if !link.is_connected() {
+            link.retry_now();
             warn!("can't control the peer: not connected");
             return;
         }

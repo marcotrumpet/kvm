@@ -12,7 +12,7 @@ use iroh::endpoint::{ConnectOptions, Connection, presets};
 use iroh::{Endpoint, EndpointId, SecretKey};
 use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use n0_future::StreamExt;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -23,6 +23,10 @@ const IDENTITY_FILE: &str = "identity.key";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const RETRY_MIN: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(5);
+/// The longest wait between attempts to reach a peer that doesn't answer (asleep, off or
+/// away): each attempt already lasts `CONNECT_TIMEOUT`, and trying without a pause kept
+/// thousands of them a day going at a sleeping laptop.
+const RETRY_UNREACHABLE_MAX: Duration = Duration::from_secs(30);
 /// mDNS service name: only KVM machines discover each other.
 const MDNS_SERVICE: &str = "kvm";
 /// User data published with our addresses. In pairing mode it is this prefix plus the
@@ -70,6 +74,26 @@ struct Inner {
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// Pairing mode: listed by nearby machines and accepting pairing requests.
     discoverable: std::sync::atomic::AtomicBool,
+    /// For each peer this machine dials: ends the wait before the next attempt (the peer
+    /// showed up on this network, or the user wants it now).
+    retries: Mutex<HashMap<EndpointId, Arc<Notify>>>,
+}
+
+impl Inner {
+    fn retry(&self, peer: EndpointId) -> Arc<Notify> {
+        self.retries.lock().unwrap().entry(peer).or_default().clone()
+    }
+
+    fn retry_all(&self) {
+        for retry in self.retries.lock().unwrap().values() {
+            retry.notify_one();
+        }
+    }
+}
+
+/// The wait after a failed attempt, given the one before it.
+fn next_backoff(backoff: Duration, max: Duration) -> Duration {
+    (backoff * 2).min(max)
 }
 
 impl Node {
@@ -112,6 +136,7 @@ impl Node {
                 events_rx: Mutex::new(Some(events_rx)),
                 tasks: Mutex::default(),
                 discoverable: std::sync::atomic::AtomicBool::new(false),
+                retries: Mutex::default(),
             }),
         };
         let mut tasks = vec![tokio::spawn(accept_loop(node.clone()))];
@@ -379,6 +404,10 @@ async fn discovery_loop(node: Node, mdns: MdnsAddressLookup) {
                 if id == node.id() {
                     continue;
                 }
+                // A peer we dial is on this network (again): don't wait to try it.
+                if let Some(retry) = node.inner.retries.lock().unwrap().get(&id) {
+                    retry.notify_one();
+                }
                 let name = endpoint_info
                     .data
                     .user_data()
@@ -427,23 +456,50 @@ async fn maintain(
     events: mpsc::UnboundedSender<Event>,
 ) {
     let dialer = matches!(target, Target::Dial(_));
+    let retry = match &target {
+        Target::Dial(peer) => Some(node.inner.retry(*peer)),
+        Target::Accept(_) => None,
+    };
     let mut backoff = RETRY_MIN;
+    // Waits before the next attempt at a peer that didn't answer; false if it was cut short.
+    let wait = |backoff: Duration| {
+        let retry = retry.clone();
+        async move {
+            match retry {
+                Some(retry) => tokio::select! {
+                    _ = tokio::time::sleep(backoff) => true,
+                    _ = retry.notified() => false,
+                },
+                None => {
+                    tokio::time::sleep(backoff).await;
+                    true
+                }
+            }
+        }
+    };
     loop {
         let conn = match &mut target {
             Target::Dial(peer) => {
                 let peer = *peer;
-                match tokio::time::timeout(CONNECT_TIMEOUT, node.endpoint.connect(peer, ALPN)).await {
-                Ok(Ok(conn)) => conn,
-                Ok(Err(err)) => {
-                    warn!("connecting to {}: {err:#}", peer.fmt_short());
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(RETRY_MAX);
-                    continue;
-                }
-                Err(_) => {
-                    warn!("connecting to {} timed out", peer.fmt_short());
-                    continue;
-                }
+                let result = tokio::time::timeout(CONNECT_TIMEOUT, node.endpoint.connect(peer, ALPN)).await;
+                match result {
+                    Ok(Ok(conn)) => conn,
+                    failed => {
+                        // Said once per stretch out of reach, not at every attempt.
+                        if backoff == RETRY_MIN {
+                            match failed {
+                                Ok(Err(err)) => warn!("connecting to {}: {err:#}", peer.fmt_short()),
+                                _ => warn!("connecting to {} timed out", peer.fmt_short()),
+                            }
+                        }
+                        tracing::debug!("trying {} again in {backoff:?}", peer.fmt_short());
+                        backoff = if wait(backoff).await {
+                            next_backoff(backoff, RETRY_UNREACHABLE_MAX)
+                        } else {
+                            RETRY_MIN * 2
+                        };
+                        continue;
+                    }
                 }
             }
             Target::Accept(rx) => match rx.recv().await {
@@ -500,6 +556,12 @@ impl Link {
         if let Some(s) = self.current.lock().unwrap().as_ref() {
             f(s);
         }
+    }
+
+    /// Tries a peer that didn't answer again now, rather than after the wait between
+    /// attempts: the user wants it (switching to it, opening its app).
+    pub fn retry_now(&self) {
+        self.node.retry_all();
     }
 
     pub fn is_connected(&self) -> bool {
@@ -659,4 +721,25 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = opts.open(path).with_context(|| format!("creating {}", path.display()))?;
     file.write_all(bytes)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_grows_to_its_limit() {
+        let mut backoff = RETRY_MIN;
+        let mut waited = Duration::ZERO;
+        let mut attempts = 0;
+        while backoff < RETRY_UNREACHABLE_MAX {
+            waited += backoff;
+            backoff = next_backoff(backoff, RETRY_UNREACHABLE_MAX);
+            attempts += 1;
+        }
+        // Quick at first (a peer that restarts is back within seconds), then slow.
+        assert_eq!(attempts, 7);
+        assert!(waited < Duration::from_secs(32));
+        assert_eq!(next_backoff(backoff, RETRY_UNREACHABLE_MAX), RETRY_UNREACHABLE_MAX);
+    }
 }
