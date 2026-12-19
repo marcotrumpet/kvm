@@ -5,6 +5,8 @@
 #   gh workflow run release.yml -f notes="one item per line"
 # If only the Windows or Linux build failed, fix it and run again with desktop_only, which
 # adds them to the release already published (gh workflow run release.yml -f desktop_only=true).
+# For a change to the Mac app alone, mac_only skips the Windows and Linux builds; they can
+# be added to the release later with desktop_only.
 #
 # Secrets:
 #   SPARKLE_PRIVATE_KEY          update signing key (generate_keys -x)
@@ -30,6 +32,10 @@ on:
         description: "Only the Windows and Linux apps, added to the release already published for this version (when their build failed)"
         type: boolean
         default: false
+      mac_only:
+        description: "Only the Mac app: no Windows or Linux build (they can be added later with desktop_only)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -38,6 +44,7 @@ concurrency: release
 
 jobs:
   windows:
+    if: ${{ !inputs.mac_only }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -71,6 +78,7 @@ jobs:
           path: dist/KVM-windows-setup.exe
 
   linux:
+    if: ${{ !inputs.mac_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -155,7 +163,7 @@ jobs:
   desktop:
     needs: [mac, windows, linux]
     # Also when the mac job was skipped (desktop_only), not when it failed.
-    if: ${{ !failure() && !cancelled() }}
+    if: ${{ !inputs.mac_only && !failure() && !cancelled() }}
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
