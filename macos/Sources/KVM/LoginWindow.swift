@@ -1,4 +1,5 @@
 import AppKit
+import Network
 import os
 import SystemConfiguration
 
@@ -320,18 +321,37 @@ final class LoginWindowHost {
 /// with the command, so the password is typed into ssh, never into KVM. The Mac then starts
 /// up to its login window, where its login window helper connects.
 enum RemoteUnlock {
-    /// Asks for (or confirms) its user name and address, then opens Terminal. Main thread.
+    /// Asks for (or confirms) its user name and address, checks it answers, then opens
+    /// Terminal. Main thread.
     static func start(for link: PeerLink) {
         let config = link.state.config
         let name = displayName(link.name)
-        let userField = NSTextField(string: config.unlockUser ?? NSUserName())
-        let hostField = NSTextField(string: config.unlockHost ?? guessHost(name))
-        for field in [userField, hostField] { field.frame.size.width = 260 }
-        let grid = NSGridView(views: [
+        let guess = guessHost(name)
+        // Saved values go through `normalize` too: versions before 0.24.3 saved them as typed.
+        let saved = normalize(user: config.unlockUser ?? NSUserName(), host: config.unlockHost ?? guess)
+        let userField = NSTextField(string: saved.user)
+        let hostField = NSTextField(string: saved.host)
+        userField.placeholderString = "marco"
+        hostField.placeholderString = "mac.local or 192.168.1.20"
+        // A width constraint, not a frame: the grid lays its cells out with Auto Layout, and an
+        // editable field has no width of its own there (it collapsed to nothing).
+        for field in [userField, hostField] { field.widthAnchor.constraint(equalToConstant: 260).isActive = true }
+        userField.nextKeyView = hostField
+        var rows: [[NSView]] = [
             [NSTextField(labelWithString: "User name:"), userField],
             [NSTextField(labelWithString: "Address:"), hostField],
-        ])
+        ]
+        // An IP address changes when the router hands out another; its name doesn't.
+        let suggestion = Suggestion(host: guess, field: hostField)
+        if !guess.isEmpty, saved.host.caseInsensitiveCompare(guess) != .orderedSame {
+            let button = NSButton(title: "Use its name: \(guess)", target: suggestion, action: #selector(Suggestion.use(_:)))
+            button.bezelStyle = .inline
+            button.controlSize = .small
+            rows.append([NSGridCell.emptyContentView, button])
+        }
+        let grid = NSGridView(views: rows)
         grid.rowSpacing = 8
+        grid.column(at: 1).xPlacement = .leading
         grid.frame.size = grid.fittingSize
 
         let alert = NSAlert()
@@ -347,13 +367,17 @@ enum RemoteUnlock {
         alert.accessoryView = grid
         alert.addButton(withTitle: "Unlock")
         alert.addButton(withTitle: "Cancel")
-        alert.window.initialFirstResponder = hostField
+        // The user name is usually right once saved; the first time, start from the top.
+        alert.window.initialFirstResponder = config.unlockUser == nil ? userField : hostField
         NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let answer = withExtendedLifetime(suggestion) { alert.runModal() }
+        guard answer == .alertFirstButtonReturn else { return }
 
-        let user = userField.stringValue.trimmingCharacters(in: .whitespaces)
-        let host = hostField.stringValue.trimmingCharacters(in: .whitespaces)
-        guard isSafe(user, extra: "._-"), isSafe(host, extra: ".:-_%"), !host.hasPrefix("-"), !user.hasPrefix("-") else {
+        let typed = normalize(user: userField.stringValue.trimmingCharacters(in: .whitespaces),
+                              host: hostField.stringValue.trimmingCharacters(in: .whitespaces))
+        let (user, host) = typed
+        guard isSafe(user, extra: "._-"), isSafe(host, extra: ".:-_%"), !host.hasPrefix("-"), !user.hasPrefix("-"),
+              !looksLikeAddress(user) else {
             let error = NSAlert()
             error.messageText = "That user name or address isn't valid"
             error.informativeText = "Use the short user name (as in /Users/name) and a name like mac.local or an IP address."
@@ -364,7 +388,68 @@ enum RemoteUnlock {
             $0.unlockUser = user
             $0.unlockHost = host
         }
-        openTerminal(name: name, user: user, host: host)
+        connect(link, name: name, user: user, host: host)
+    }
+
+    /// Opens Terminal if the Mac answers on the SSH port; says so if it doesn't, rather than
+    /// leaving ssh to wait in silence for a password prompt that never comes. Main thread.
+    private static func connect(_ link: PeerLink, name: String, user: String, host: String, note: String = "") {
+        reachable(host) { yes in
+            if yes {
+                openTerminal(name: name, user: user, host: host)
+                return
+            }
+            Log.info("unlock: \(host) doesn't answer on the SSH port")
+            let mac = link.state.config.wakeAddress
+            let alert = NSAlert()
+            alert.messageText = "Can't reach \(name) at \(host)"
+            alert.informativeText = note + """
+                It doesn't answer on the network. It may be off or asleep, have another address \
+                now, or have Remote Login turned off. A Mac waiting for its password after a \
+                restart is on Wi-Fi only with macOS 26.5 or later: before that it needs Ethernet.
+                """
+            alert.addButton(withTitle: "Try Again")
+            alert.addButton(withTitle: "Change Address…")
+            if mac != nil { alert.addButton(withTitle: "Wake") }
+            alert.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                connect(link, name: name, user: user, host: host)
+            case .alertSecondButtonReturn:
+                start(for: link)
+            case .alertThirdButtonReturn where mac != nil:
+                let sent = mac.map(Core.wake(mac:)) ?? false
+                connect(link, name: name, user: user, host: host,
+                        note: sent ? "Asked it to wake, and it still doesn't answer. Give it a few seconds, then try again.\n\n"
+                                   : "Couldn't send the wake signal.\n\n")
+            default:
+                break
+            }
+        }
+    }
+
+    /// Whether something accepts connections on the SSH port there, within a few seconds
+    /// (longer after a wake signal isn't needed: Try Again is one click). Calls back on main.
+    private static func reachable(_ host: String, _ done: @escaping (Bool) -> Void) {
+        let queue = DispatchQueue(label: "kvm.unlock.probe")
+        let connection = NWConnection(host: NWEndpoint.Host(host), port: 22, using: .tcp)
+        var finished = false
+        let finish: (Bool) -> Void = { yes in
+            guard !finished else { return }
+            finished = true
+            connection.cancel()
+            DispatchQueue.main.async { done(yes) }
+        }
+        connection.stateUpdateHandler = { state in
+            switch state {
+            case .ready: finish(true)
+            case .failed: finish(false)
+            default: break  // .waiting: it may still answer before the deadline
+            }
+        }
+        connection.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + 4) { finish(false) }
     }
 
     private static func openTerminal(name: String, user: String, host: String) {
@@ -373,10 +458,13 @@ enum RemoteUnlock {
             #!/bin/sh
             clear
             echo "Unlocking "\(quotedName)": type its password when asked."
+            echo "Connecting to \(host)…"
             echo
-            /usr/bin/ssh -o ConnectTimeout=20 \(user)@\(host)
+            /usr/bin/ssh -o ConnectTimeout=10 \(user)@\(host)
             echo
             echo "If it unlocked, "\(quotedName)" is starting up. In a minute KVM connects at its login window."
+            echo "If it never asked for the password, it couldn't be reached at \(host):"
+            echo "check the address, and that Remote Login is on."
             """
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("KVM Unlock.command")
         do {
@@ -394,6 +482,42 @@ enum RemoteUnlock {
             NSWorkspace.shared.open(url)
         }
         Log.info("opened Terminal to unlock \(host) over SSH")
+    }
+
+    /// Puts what was typed where it belongs: "user@address" in one field is split, and an
+    /// address in the user name field with a plain name as the address is swapped back.
+    static func normalize(user: String, host: String) -> (user: String, host: String) {
+        var user = user, host = host
+        for field in [host, user] {
+            guard let at = field.lastIndex(of: "@") else { continue }
+            user = String(field[..<at])
+            host = String(field[field.index(after: at)...])
+            break
+        }
+        if looksLikeAddress(user), !host.isEmpty, !looksLikeAddress(host) { swap(&user, &host) }
+        return (user, host)
+    }
+
+    /// An IP address or a Bonjour name: never a user name.
+    private static func looksLikeAddress(_ s: String) -> Bool {
+        var buffer = in6_addr()
+        return inet_pton(AF_INET, s, &buffer) == 1 || inet_pton(AF_INET6, s, &buffer) == 1
+            || s.lowercased().hasSuffix(".local")
+    }
+
+    /// The "Use its name" button under the address field.
+    private final class Suggestion: NSObject {
+        let host: String
+        let field: NSTextField
+        init(host: String, field: NSTextField) {
+            self.host = host
+            self.field = field
+        }
+
+        @objc func use(_ sender: NSButton) {
+            field.stringValue = host
+            sender.isHidden = true
+        }
     }
 
     /// The name without the login window helper's note.
