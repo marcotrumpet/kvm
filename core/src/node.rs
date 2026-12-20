@@ -683,6 +683,12 @@ impl Link {
 impl Drop for Link {
     fn drop(&mut self) {
         self.task.abort();
+        // The session's own tasks keep its connection alive (and answering heartbeats), so
+        // without this the peer went on as if still connected: sharing its screen, its
+        // displays rearranged for the viewer, until this app quit.
+        if let Some(session) = self.current.lock().unwrap().take() {
+            session.close("link dropped");
+        }
         match &self.route {
             Route::None => {}
             Route::Peer(peer, tx) => {

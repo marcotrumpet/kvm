@@ -486,6 +486,12 @@ impl Session {
         self.finished().await;
     }
 
+    /// Closes the connection without waiting: the peer sees it end at once, rather than
+    /// when its heartbeat gives up. The final events still follow.
+    pub(crate) fn close(&self, reason: &str) {
+        self.shared.conn.close(0u32.into(), reason.as_bytes());
+    }
+
     /// Resolves once the session has ended for any reason.
     pub async fn finished(&self) {
         let handle = self.supervisor.lock().unwrap().take();
