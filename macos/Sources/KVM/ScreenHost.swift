@@ -31,6 +31,15 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
     private var encoderNumber = 0
     private let forceKeyframe = OSAllocatedUnfairLock(initialState: true)
     private var starting = false
+    /// Counts capture starts, to tell one that was given up on (or stopped) when it finally
+    /// returns. Main thread.
+    private var attempt = 0
+    /// Starts given up on in a row because they took too long. Main thread.
+    private var slowStarts = 0
+    /// How long ScreenCaptureKit may take to start before trying again. It has hung for
+    /// minutes (once, 20 Dec 2026), the viewer black all along and asking again in vain.
+    private static let startTimeout: TimeInterval = 10
+    private static let maxSlowStarts = 2
     // Adaptive quality, confined to `queue`. `fullSize` is the largest size the viewer
     // accepts; `level` the rung of the quality ladder currently streamed.
     private struct Level: Equatable {
@@ -105,21 +114,48 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
             return
         }
         starting = true
+        attempt += 1
+        let mine = attempt
         Task { @MainActor in
-            defer { starting = false }
             do {
-                try await begin(params)
+                guard try await begin(params, attempt: mine) else { return } // given up on
+                starting = false
+                slowStarts = 0
                 onSharingChanged?(true)
             } catch {
+                guard mine == attempt else { return }
+                starting = false
                 Log.warn("starting screen capture: \(error)")
                 stop()
             }
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.startTimeout) { [weak self] in
+            self?.startTookTooLong(mine)
+        }
+    }
+
+    /// Main thread: start `mine` hasn't finished. Starts it again, which a late return of
+    /// this one then can't disturb; after a couple of tries, waits for the last one instead
+    /// (if ScreenCaptureKit serves them one at a time, giving up on all would never share).
+    private func startTookTooLong(_ mine: Int) {
+        guard starting, mine == attempt else { return }
+        guard slowStarts < Self.maxSlowStarts, let params = lastParams else {
+            Log.warn("screen capture still hasn't started: waiting for it")
+            return
+        }
+        slowStarts += 1
+        Log.warn("screen capture didn't start within \(Int(Self.startTimeout)) s: trying again")
+        starting = false
+        start(params)
     }
 
     /// Main thread.
     func stop() {
         let wasSharing = isSharing
+        // A start still under way is stopped too, when it returns.
+        attempt += 1
+        starting = false
+        slowStarts = 0
         let stream = self.stream
         self.stream = nil
         grabber?.cancel()
@@ -243,14 +279,19 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         return CGSize(width: Double(mode?.pixelWidth ?? display.width), height: Double(mode?.pixelHeight ?? display.height))
     }
 
+    /// False if `attempt` was given up on or stopped meanwhile: nothing of it is kept.
     @MainActor
-    private func begin(_ params: VideoParams) async throws {
+    private func begin(_ params: VideoParams, attempt: Int) async throws -> Bool {
         if ScreenHost.grabsDisplay {
             let id = target(for: params)
-            if ScreenHost.grab(id) != nil { return try beginGrabbing(id, params) }
+            if ScreenHost.grab(id) != nil {
+                try beginGrabbing(id, params)
+                return true
+            }
             Log.warn("grabbing display \(id) failed: trying ScreenCaptureKit")
         }
         let display = try await ScreenHost.scDisplay(target(for: params))
+        guard attempt == self.attempt else { return false }
         capturedDisplay = display.displayID
         // Native pixel size, scaled down to fit what the viewer asked for.
         let native = ScreenHost.nativeSize(of: display)
@@ -272,6 +313,8 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
 
         let encoder = try queue.sync { try makeEncoder(width: width, height: height) }
         queue.sync {
+            // One from a start given up on, still waiting for its capture.
+            if let old = self.encoder { VTCompressionSessionInvalidate(old) }
             self.encoder = encoder
             self.encoderSize = CGSize(width: width, height: height)
         }
@@ -282,9 +325,15 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
         try await stream.startCapture()
+        guard attempt == self.attempt else {
+            Log.info("a screen capture start finished too late: discarded")
+            try? await stream.stopCapture()
+            return false
+        }
         self.stream = stream
         Log.info("screen sharing started: \(width)x\(height) @ \(start.fps) fps, \(targetKbps) kbit/s (up to \(params.bitrateKbps))"
                  + "\(params.hevc ? ", HEVC if available" : "")\(params.audio ? ", with sound" : "")")
+        return true
     }
 
     /// Any thread: the core adapted the bitrate to the link.
