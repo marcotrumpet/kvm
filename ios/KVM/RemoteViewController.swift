@@ -48,6 +48,11 @@ final class RemoteViewController: UIViewController {
     /// this screen's shape, or an extra display for this screen.
     private var fitHost = Prefs.hostFit
     private let fitButton = UIButton(type: .system)
+    private var passwordButton: UIButton?
+    /// Since when a picture is awaited (asked for, or the link came back), until the first
+    /// frame: a stream may take a while to start, or not start at all.
+    private var waitingSince: Date?
+    private var lastLink = AppModel.LinkState.idle
     private var sound = Prefs.sound
     private var mode = Prefs.touchMode
     private var barCollapsed = false
@@ -164,8 +169,13 @@ final class RemoteViewController: UIViewController {
             status.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -48),
         ])
 
-        model.$link.combineLatest(model.$active).receive(on: RunLoop.main).sink { [weak self] _, active in
+        model.$link.combineLatest(model.$active).receive(on: RunLoop.main).sink { [weak self] link, active in
             guard let self else { return }
+            // Back after a reconnection: the computer starts a new stream.
+            if link == .connected, lastLink != .connected, lastLink != .stalled, screenOn, requestedSize != nil {
+                awaitPicture()
+            }
+            lastLink = link
             if active == nil {
                 dismiss(animated: true)
             } else {
@@ -278,16 +288,41 @@ final class RemoteViewController: UIViewController {
         let text: String? = switch model.link {
         case .idle, .connecting: "Connecting to \(name)…"
         case .stalled: "Connection to \(name) lost, waiting…"
-        case .connected: screenOn ? (videoView.videoSize == .zero ? "Waiting for the screen…" : nil)
-            : "Use this screen as a trackpad for \(name)"
+        case .connected: screenOn ? waitingText(name) : "Use this screen as a trackpad for \(name)"
         }
         status.text = text
         status.isHidden = text == nil
     }
 
+    /// While no picture has come: what to say, more after a while.
+    private func waitingText(_ name: String) -> String? {
+        guard videoView.videoSize == .zero || waitingSince != nil else { return nil }
+        guard let since = waitingSince, Date().timeIntervalSince(since) >= Self.slowPicture else {
+            return "Waiting for the screen…"
+        }
+        return """
+            Waiting for the screen…
+
+            \(name) hasn't started sending it. Look on \(name) for a macOS message about \
+            recording the screen; it keeps trying meanwhile.
+            """
+    }
+
+    private static let slowPicture: TimeInterval = 8
+
+    private func awaitPicture() {
+        if waitingSince == nil { waitingSince = Date() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.slowPicture + 0.1) { [weak self] in
+            self?.updateStatus()
+        }
+    }
+
     // MARK: Screen
 
     private func startVideo() {
+        // A new stream only when the picture isn't there yet: a change of size or
+        // quality keeps the current one going.
+        if videoView.videoSize == .zero { awaitPicture() }
         requestedSize = pixelSize
         // Zoomed in, more pixels than the screen has keep the picture sharp (the computer
         // sends at most its display's own resolution). A fitted computer takes only this
@@ -307,6 +342,7 @@ final class RemoteViewController: UIViewController {
 
     private func stopVideo() {
         requestedSize = nil
+        waitingSince = nil
         model.stopViewing()
         frames.reset()
         videoView.renderer.flush(removingDisplayedImage: true, completionHandler: nil)
@@ -408,6 +444,10 @@ final class RemoteViewController: UIViewController {
             updateStatus()
         }
         renderer.enqueue(sample)
+        if waitingSince != nil {
+            waitingSince = nil
+            updateStatus()
+        }
     }
 
     /// `p` (view coordinates) as a fraction of the picture, or nil without one.
@@ -492,6 +532,9 @@ final class RemoteViewController: UIViewController {
             self?.model.sendClipboard()
             self?.showHint("Clipboard sent: paste it on the computer")
         }
+        let password = button("key", "Type password") { [weak self] in self?.typePassword() }
+        passwordButton = password
+        updatePasswordMenu()
         var displayConfig = UIButton.Configuration.plain()
         displayConfig.image = UIImage(systemName: "rectangle.on.rectangle")
         displayConfig.baseForegroundColor = .white
@@ -539,7 +582,7 @@ final class RemoteViewController: UIViewController {
         help.showsMenuAsPrimaryAction = true
         let macButtons = actions.map { button($0.symbol, $0.title, action: $0.run) } + [help]
 
-        barButtons = [close, keys, modeButton, screen, viewOnlyButton, fitButton, resolutionButton, soundButton, micButton, displayButton, clipboard] + macButtons + [info]
+        barButtons = [close, keys, modeButton, screen, viewOnlyButton, fitButton, resolutionButton, soundButton, micButton, displayButton, clipboard, password] + macButtons + [info]
         bar.addArrangedSubviews(barButtons)
         bar.axis = .horizontal
         bar.alignment = .center
@@ -602,6 +645,150 @@ final class RemoteViewController: UIViewController {
         barBackground.addGestureRecognizer(barDrag)
         // A sideways swipe over buttons that don't fit scrolls them; anything else moves the bar.
         barScroller.panGestureRecognizer.require(toFail: barDrag)
+    }
+
+    // MARK: Password
+
+    /// Types the computer's saved password and Return, after Face ID; the first time, asks
+    /// for the password to save. It is typed wherever the computer's cursor is, so this is
+    /// for when its screen shows the password field.
+    private func typePassword() {
+        guard let computer = model.active else { return }
+        guard !Prefs.viewOnly else {
+            showHint("View only: turn it off to type the password")
+            return
+        }
+        guard SavedPassword.exists(for: computer.id) else {
+            askPassword(for: computer)
+            return
+        }
+        SavedPassword.read(for: computer.id, reason: "Type the password on \(computer.name)") { [weak self] result in
+            guard let self, model.active?.id == computer.id else { return }
+            switch result {
+            case .success(let password):
+                guard model.link == .connected, !Prefs.viewOnly else {
+                    showHint("Not connected: the password wasn't typed")
+                    return
+                }
+                core?.sendText(password + "\n")
+                showHint("Password typed")
+            case .failure(.cancelled):
+                break
+            case .failure:
+                // Gone with a change of the enrolled faces or fingers: ask for it again.
+                SavedPassword.delete(for: computer.id)
+                updatePasswordMenu()
+                showHint("The saved password is no longer available: tap again to save it")
+            }
+        }
+    }
+
+    private func askPassword(for computer: Computer) {
+        guard SavedPassword.available else {
+            let alert = UIAlertController(
+                title: "Face ID or Touch ID is needed",
+                message: "Set it up in Settings, and allow it for KVM, to keep a computer's password on this device.",
+                preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .cancel))
+            present(alert, animated: true)
+            return
+        }
+        let alert = UIAlertController(
+            title: "Password of \(computer.name)",
+            message: """
+                KVM keeps it on this device, behind Face ID or Touch ID, and types it on \(computer.name) \
+                followed by Return when you tap the key button. Tap it only when \(computer.name) shows \
+                its password field: it is typed wherever the cursor is.
+                """,
+            preferredStyle: .alert)
+        alert.addTextField {
+            $0.isSecureTextEntry = true
+            $0.placeholder = "Password"
+            $0.textContentType = .password
+        }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Save", style: .default) { [weak self, weak alert] _ in
+            guard let self, let password = alert?.textFields?.first?.text, !password.isEmpty else { return }
+            do {
+                try SavedPassword.save(password, for: computer.id)
+                updatePasswordMenu()
+                showHint("Saved: tap the key to type it")
+            } catch {
+                showHint("The password couldn't be saved")
+            }
+        })
+        present(alert, animated: true)
+    }
+
+    /// Touch and hold the key button: type a password from the password manager, change or
+    /// forget the saved one.
+    private func updatePasswordMenu() {
+        guard let button = passwordButton, let computer = model.active else { return }
+        let saved = SavedPassword.exists(for: computer.id)
+        button.configuration?.image = UIImage(systemName: saved ? "key.fill" : "key")
+        var items: [UIMenuElement] = [
+            UIAction(title: "Type from Password Manager…", image: UIImage(systemName: "person.badge.key")) { [weak self] _ in
+                self?.typeFromPasswordManager()
+            },
+        ]
+        if saved {
+            items += [
+                UIAction(title: "Change Password…", image: UIImage(systemName: "pencil")) { [weak self] _ in
+                    self?.askPassword(for: computer)
+                },
+                UIAction(title: "Forget Password", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
+                    SavedPassword.delete(for: computer.id)
+                    self?.updatePasswordMenu()
+                    self?.showHint("Password forgotten")
+                },
+            ]
+        }
+        button.menu = UIMenu(children: items)
+    }
+
+    /// Fills a user name and password from iOS AutoFill (iCloud Keychain, Bitwarden, any
+    /// password manager set up for it) and types them on the computer. Nothing is kept here
+    /// and nothing goes through the clipboard: the fields go with the alert.
+    private func typeFromPasswordManager() {
+        guard let computer = model.active else { return }
+        guard !Prefs.viewOnly else {
+            showHint("View only: turn it off to type a password")
+            return
+        }
+        let alert = UIAlertController(
+            title: "Type on \(computer.name)",
+            message: """
+                Tap a field, then pick the login above the keyboard (Passwords… to search). \
+                It is typed where \(computer.name)'s cursor is, followed by Return.
+                """,
+            preferredStyle: .alert)
+        alert.addTextField {
+            $0.placeholder = "User name (optional)"
+            $0.textContentType = .username
+            $0.autocapitalizationType = .none
+            $0.autocorrectionType = .no
+        }
+        alert.addTextField {
+            $0.placeholder = "Password"
+            $0.isSecureTextEntry = true
+            $0.textContentType = .password
+        }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        let send = { [weak self, weak alert] (withUser: Bool) in
+            guard let self, let fields = alert?.textFields, fields.count == 2 else { return }
+            let user = fields[0].text ?? "", password = fields[1].text ?? ""
+            guard !password.isEmpty else { return }
+            guard model.active?.id == computer.id, model.link == .connected, !Prefs.viewOnly else {
+                showHint("Not connected: nothing was typed")
+                return
+            }
+            // Tab from the user name field to the password field, as on any login form.
+            core?.sendText((withUser && !user.isEmpty ? user + "\t" : "") + password + "\n")
+            showHint(withUser && !user.isEmpty ? "User name and password typed" : "Password typed")
+        }
+        alert.addAction(UIAlertAction(title: "Type Password", style: .default) { _ in send(false) })
+        alert.addAction(UIAlertAction(title: "Type User Name and Password", style: .default) { _ in send(true) })
+        present(alert, animated: true)
     }
 
     // MARK: Moving the bar

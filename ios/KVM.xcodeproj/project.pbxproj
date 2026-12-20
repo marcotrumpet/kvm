@@ -217,6 +217,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = KVM;
 				INFOPLIST_KEY_NSCameraUsageDescription = "KVM scans the pairing code shown on your computer.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "KVM sends your microphone to the computer you control, for calls there.";
+				INFOPLIST_KEY_NSFaceIDUsageDescription = "KVM uses Face ID before typing your computer\U2019s saved password.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "KVM connects directly to your computer on the local network.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
@@ -228,7 +229,7 @@
 					"@executable_path/Frameworks",
 				);
 				LIBRARY_SEARCH_PATHS = "$(PROJECT_DIR)/../target/ios/$(PLATFORM_NAME)";
-				MARKETING_VERSION = 0.16.0;
+				MARKETING_VERSION = 0.17.0;
 				OTHER_LDFLAGS = (
 					"-lkvm_ffi",
 					"-framework",
@@ -262,6 +263,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = KVM;
 				INFOPLIST_KEY_NSCameraUsageDescription = "KVM scans the pairing code shown on your computer.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "KVM sends your microphone to the computer you control, for calls there.";
+				INFOPLIST_KEY_NSFaceIDUsageDescription = "KVM uses Face ID before typing your computer\U2019s saved password.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "KVM connects directly to your computer on the local network.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
@@ -273,7 +275,7 @@
 					"@executable_path/Frameworks",
 				);
 				LIBRARY_SEARCH_PATHS = "$(PROJECT_DIR)/../target/ios/$(PLATFORM_NAME)";
-				MARKETING_VERSION = 0.16.0;
+				MARKETING_VERSION = 0.17.0;
 				OTHER_LDFLAGS = (
 					"-lkvm_ffi",
 					"-framework",

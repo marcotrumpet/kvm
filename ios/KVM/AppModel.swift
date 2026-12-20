@@ -120,6 +120,7 @@ final class AppModel: ObservableObject {
         if active?.id == computer.id { disconnect() }
         computers.removeAll { $0.id == computer.id }
         Store.computers = computers
+        SavedPassword.delete(for: computer.id)
     }
 
     private func handle(_ event: MachineEvent) {
