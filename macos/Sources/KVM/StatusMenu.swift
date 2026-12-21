@@ -170,6 +170,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSWindowDelegate {
         view.representedObject = link.id
         view.isEnabled = s.connected || s.viewingPeer
         menu.addItem(view)
+        menu.addItem(passwordItem(for: link, peer: peer, enabled: s.connected && !s.stalled && mode.canControl(link.id)))
         let sendFiles = NSMenuItem(title: "Send Files to \(peer)…", action: #selector(chooseFiles(_:)), keyEquivalent: "")
         sendFiles.target = self
         sendFiles.representedObject = link.id
@@ -245,6 +246,49 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSWindowDelegate {
         guard let target = dropTarget else { return false }
         target.files.send(urls)
         return true
+    }
+
+    /// Typing a password there: the saved one after Touch ID, or one from the password manager.
+    private func passwordItem(for link: PeerLink, peer: String, enabled: Bool) -> NSMenuItem {
+        let saved = PeerPassword.exists(for: link.id)
+        let item = NSMenuItem(title: "Type Password on \(peer)", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        func add(_ title: String, _ action: Selector, enabled: Bool = true) {
+            let i = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            i.target = self
+            i.representedObject = link.id
+            i.isEnabled = enabled
+            sub.addItem(i)
+        }
+        add(saved ? "Type Saved Password" : "Set Up Password…", #selector(typePassword(_:)), enabled: enabled)
+        add("Type from Password Manager…", #selector(typeFromPasswordManager(_:)), enabled: enabled)
+        if saved {
+            sub.addItem(.separator())
+            add("Change Password…", #selector(changePassword(_:)))
+            add("Forget Password", #selector(forgetPassword(_:)))
+        }
+        item.submenu = sub
+        return item
+    }
+
+    @objc private func typePassword(_ item: NSMenuItem) {
+        guard let link = link(of: item) else { return }
+        PeerPassword.type(on: link)
+    }
+
+    @objc private func typeFromPasswordManager(_ item: NSMenuItem) {
+        guard let link = link(of: item) else { return }
+        PeerPassword.typeFromPasswordManager(on: link)
+    }
+
+    @objc private func changePassword(_ item: NSMenuItem) {
+        guard let link = link(of: item) else { return }
+        PeerPassword.ask(for: link)
+    }
+
+    @objc private func forgetPassword(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String else { return }
+        PeerPassword.delete(for: id)
     }
 
     @objc private func unlockAfterRestart(_ sender: NSMenuItem) {

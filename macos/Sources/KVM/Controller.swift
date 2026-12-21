@@ -9,6 +9,12 @@ enum Mode: Equatable {
     case controlling(String)
     /// That peer's mouse and keyboard drive this Mac.
     case controlledBy(String)
+
+    /// This Mac may take control of that peer (not while any peer drives it).
+    func canControl(_ id: String) -> Bool {
+        if case .controlledBy = self { return false }
+        return true
+    }
 }
 
 /// What the UI shows. Main thread only. Any paired computer's `PeerState` changing also
@@ -151,6 +157,7 @@ final class Controller {
         subscriptions[id] = nil
         state.links.removeAll { $0 === link }
         Settings.peers.removeAll { $0.id == id }
+        PeerPassword.delete(for: id)
         linksChanged()
         updateHotkeys()
         updateEdges()
@@ -570,6 +577,9 @@ final class PeerLink {
     }
 
     /// Any thread.
+    /// This Mac is controlling it.
+    var isControlled: Bool { controller.isControlling(self) }
+
     func controlPeer() {
         guard core.isConnected else {
             core.retryNow()
