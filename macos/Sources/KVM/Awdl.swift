@@ -16,6 +16,8 @@ final class Awdl {
 
     private var subscription: AnyCancellable?
     private var pendingRestore: DispatchWorkItem?
+    /// An update of the helper waiting for the admin password. Main thread.
+    private var refreshPrompt: Admin.Prompt?
     private(set) var requested = false
 
     /// Follows the connection state. Main thread only.
@@ -82,6 +84,8 @@ final class Awdl {
 
     /// Withdraws the request immediately, e.g. when quitting.
     func stop() {
+        refreshPrompt?.cancel()
+        refreshPrompt = nil
         setRequested(false)
     }
 
@@ -90,11 +94,11 @@ final class Awdl {
         pendingRestore = nil
         if connected {
             if Settings.pauseAwdl {
-                // A newer build may bundle a newer helper; reinstalling asks for the password.
-                if !Awdl.isCurrent, !setEnabled(true, connected: true) {
-                    Settings.pauseAwdl = false
-                    return
-                }
+                // A newer build may bundle a newer helper; updating it asks for the password,
+                // off the main thread: the prompt is on this Mac's screen, which whoever
+                // connected may not see (an iPad waiting for the picture), and nothing else
+                // may wait for it meanwhile. The installed helper serves until then.
+                if !Awdl.isCurrent { refreshInBackground() }
                 setRequested(true)
             } else if !Settings.awdlPrompted, Awdl.isUp == true {
                 Settings.awdlPrompted = true
@@ -104,6 +108,33 @@ final class Awdl {
             let restore = DispatchWorkItem { [weak self] in self?.setRequested(false) }
             pendingRestore = restore
             DispatchQueue.main.asyncAfter(deadline: .now() + Awdl.restoreDelay, execute: restore)
+        }
+    }
+
+    /// Main thread.
+    private func refreshInBackground() {
+        guard refreshPrompt == nil else { return }
+        let prompt = Admin.Prompt(Awdl.isInstalled ? "KVM was updated and needs to update its Wi-Fi helper."
+                                                   : "KVM needs to install its Wi-Fi helper.")
+        refreshPrompt = prompt
+        Log.info("AWDL helper is out of date, asking for the admin password")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var failed = false
+            do {
+                try Awdl.install(runAsRoot: prompt.run)
+            } catch {
+                failed = true
+                Log.warn("updating the AWDL helper: \(error)")
+            }
+            DispatchQueue.main.async {
+                guard let self, self.refreshPrompt === prompt else { return }
+                self.refreshPrompt = nil
+                // No helper at all: nothing pauses AWDL, so the setting is off.
+                if failed, !Awdl.isInstalled {
+                    Settings.pauseAwdl = false
+                    self.setRequested(false)
+                }
+            }
         }
     }
 
@@ -149,7 +180,8 @@ final class Awdl {
         Bundle.main.url(forResource: "kvm-awdl-helper", withExtension: nil)?.path
     }
 
-    private static func install() throws {
+    /// `runAsRoot`: `Admin.run` (main thread, blocks it) or an `Admin.Prompt`'s (any other).
+    private static func install(runAsRoot: (String) throws -> Void = { try Admin.run($0) }) throws {
         guard let bundled = bundledHelper else {
             throw CoreError(description: "helper missing from the app bundle")
         }
@@ -169,7 +201,7 @@ final class Awdl {
         // checked there: files in the app bundle or a temporary folder could be swapped
         // by anything running as this user while the password is typed. Copied first,
         // the helper must then carry its own identifier and this app's team.
-        try Admin.run([
+        try runAsRoot([
             "/bin/mkdir -p /Library/PrivilegedHelperTools",
             "(/bin/launchctl bootout system/\(label) 2>/dev/null || true)",
             "/bin/rm -f \(Admin.quote(helperPath))",
