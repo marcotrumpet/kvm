@@ -1,6 +1,6 @@
 //! Platform-independent input state: motion accumulation and held-input tracking.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use crate::protocol::Motion;
 
@@ -23,6 +23,51 @@ impl MotionSender {
 
     pub fn current(&self) -> Motion {
         self.state
+    }
+}
+
+/// Controller side, while viewing: the motion totals sent, by `seq`, so that a host pointer
+/// position stamped with the newest `seq` the host had applied (`Cursor::applied`) can be
+/// brought up to date with the motion sent since. Keeps only what is still unconfirmed.
+#[derive(Debug, Default)]
+pub struct MotionHistory {
+    sent: VecDeque<Motion>,
+}
+
+/// More than a second of motion at a 1000 Hz mouse: older is dropped (and only costs a
+/// slightly wrong prediction until the next position).
+const MOTION_HISTORY: usize = 2048;
+
+impl MotionHistory {
+    pub fn record(&mut self, m: Motion) {
+        if self.sent.len() == MOTION_HISTORY {
+            self.sent.pop_front();
+        }
+        self.sent.push_back(m);
+    }
+
+    /// Pointer motion sent after `applied`, up to `current` (the totals now). Forgets what
+    /// came before `applied`: positions arrive in order, so it is never asked for again.
+    pub fn pending(&mut self, applied: u64, current: Motion) -> (i64, i64) {
+        while self.sent.len() > 1 && self.sent[1].seq <= applied {
+            self.sent.pop_front();
+        }
+        let base = match self.sent.front() {
+            // Totals start at zero: nothing applied yet means all of it is pending.
+            _ if applied == 0 => Motion::default(),
+            Some(m) if m.seq <= applied => *m,
+            // Applied motion older than anything kept (dropped): count from the oldest kept.
+            Some(m) => *m,
+            None => current,
+        };
+        if base.seq > current.seq {
+            return (0, 0);
+        }
+        (current.x - base.x, current.y - base.y)
+    }
+
+    pub fn clear(&mut self) {
+        self.sent.clear();
     }
 }
 
@@ -52,6 +97,11 @@ pub struct MotionReceiver {
 }
 
 impl MotionReceiver {
+    /// The newest motion `seq` applied.
+    pub fn applied_seq(&self) -> u64 {
+        self.applied.seq
+    }
+
     /// Returns the delta to inject, or `None` if `m` is stale or a duplicate.
     pub fn apply(&mut self, m: Motion) -> Option<MotionDelta> {
         if m.seq <= self.applied.seq {
@@ -134,6 +184,42 @@ impl HeldInputs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_motion_is_what_the_host_has_not_applied_yet() {
+        let mut tx = MotionSender::default();
+        let mut history = MotionHistory::default();
+        let mut send = |dx, dy| {
+            let m = tx.add(dx, dy, 0, 0);
+            history.record(m);
+            m
+        };
+        let a = send(5, 0);
+        let b = send(3, -1);
+        let c = send(2, 4);
+        // The host hasn't applied anything yet: all of it is pending.
+        assert_eq!(history.pending(0, c), (10, 3));
+        // It applied up to `a`, then up to `b` (a position read in between).
+        assert_eq!(history.pending(a.seq, c), (5, 3));
+        assert_eq!(history.pending(b.seq, c), (2, 4));
+        // Up to date: nothing pending; and an older stamp can't resurrect forgotten motion.
+        assert_eq!(history.pending(c.seq, c), (0, 0));
+        assert_eq!(history.pending(a.seq, c), (0, 0));
+    }
+
+    #[test]
+    fn motion_history_is_bounded() {
+        let mut tx = MotionSender::default();
+        let mut history = MotionHistory::default();
+        let mut last = Motion::default();
+        for _ in 0..MOTION_HISTORY + 100 {
+            last = tx.add(1, 1, 0, 0);
+            history.record(last);
+        }
+        assert_eq!(history.sent.len(), MOTION_HISTORY);
+        // The host applied motion that was dropped since: count from the oldest kept.
+        assert_eq!(history.pending(50, last), (MOTION_HISTORY as i64 - 1, MOTION_HISTORY as i64 - 1));
+    }
 
     #[test]
     fn lost_motion_is_caught_up_by_the_next_update() {

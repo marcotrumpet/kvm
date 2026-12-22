@@ -38,7 +38,47 @@ pub enum Datagram {
     /// One encoded packet of the controller's microphone, while it controls the receiver
     /// (same format as `Audio`). The receiver offers it to its apps as a microphone.
     Microphone(Vec<u8>),
+    /// Where the host's pointer is on the display being viewed, to a viewer that draws the
+    /// pointer itself (`video::DRAWS_CURSOR`); only sent to such viewers, so peers that
+    /// predate it never see one. A newer `seq` supersedes an older one.
+    Cursor(Cursor),
 }
+
+/// The host's pointer, for a viewer that draws it over the picture itself (the host then
+/// captures its screen without it). Small enough to send at the display's refresh rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Cursor {
+    pub seq: u64,
+    /// Position on the display being streamed, as fractions of its size scaled to 0..=65535.
+    pub x: u16,
+    pub y: u16,
+    /// False while the pointer is on another display (or hidden).
+    pub visible: bool,
+    /// Which `CursorImage` it looks like.
+    pub shape: u32,
+    /// The viewer's newest [`Motion`] `seq` the host had applied when it read the position,
+    /// so the viewer can add what it has sent since (0 when the viewer isn't controlling).
+    pub applied: u64,
+}
+
+/// The host pointer's look, sent when it changes (and when viewing starts), on its own
+/// stream (`STREAM_CURSOR`). PNG, hotspot in its pixels, size in the host's points, and the
+/// size in points of the display it is shown on, which scales it and the viewer's own
+/// pointer motion onto the picture. `shape` is new with every image sent.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CursorImage {
+    pub shape: u32,
+    pub hot_x: u16,
+    pub hot_y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub display_width: u16,
+    pub display_height: u16,
+    pub png: Vec<u8>,
+}
+
+/// Longest cursor image accepted.
+pub const MAX_CURSOR_IMAGE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Control {
@@ -155,6 +195,8 @@ pub const EDGE_ALL: u8 = 0x0F;
 pub const STREAM_VIDEO: u8 = 0;
 pub const STREAM_CLIPBOARD: u8 = 1;
 pub const STREAM_FILE: u8 = 2;
+/// A [`CursorImage`] (postcard). Peers that don't know it skip the stream.
+pub const STREAM_CURSOR: u8 = 3;
 
 /// Pairing runs on its own ALPN so an unpaired machine can be asked to pair without
 /// being let into the input session.
@@ -235,6 +277,35 @@ mod tests {
         assert_eq!(clean_name("\u{202e}\t"), "Unnamed");
         assert_eq!(clean_name(&"x".repeat(1000)).len(), MAX_NAME_CHARS);
         assert_eq!(clean_name(""), "Unnamed");
+    }
+
+    #[test]
+    fn cursor_datagram_is_small_and_round_trips() {
+        let c = Cursor { seq: 1_000_000, x: 65535, y: 12_345, visible: true, shape: 70_000, applied: 5_000_000 };
+        let bytes = encode_datagram(&Datagram::Cursor(c));
+        assert!(bytes.len() <= 24, "cursor datagram is {} bytes", bytes.len());
+        assert_eq!(decode_datagram(&bytes).unwrap(), Datagram::Cursor(c));
+    }
+
+    #[test]
+    fn earlier_datagrams_keep_their_encoding() {
+        // Cursor was added last, so peers that predate it decode everything else as before
+        // (and only fail on the cursor datagram, which is never sent to them).
+        let m = Motion { seq: 1, x: 2, y: 3, scroll_x: 4, scroll_y: 5 };
+        assert_eq!(encode_datagram(&Datagram::Motion(m)), [0, 1, 4, 6, 8, 10]);
+        assert_eq!(encode_datagram(&Datagram::Audio(vec![7])), [1, 1, 7]);
+        assert_eq!(encode_datagram(&Datagram::Microphone(vec![7])), [2, 1, 7]);
+        assert_eq!(encode_datagram(&Datagram::Cursor(Cursor::default()))[0], 3);
+    }
+
+    #[test]
+    fn cursor_image_round_trips() {
+        let image = CursorImage {
+            shape: 3, hot_x: 8, hot_y: 9, width: 17, height: 23, display_width: 1920, display_height: 1080,
+            png: vec![0x89, b'P', b'N', b'G'],
+        };
+        let bytes = postcard::to_stdvec(&image).unwrap();
+        assert_eq!(postcard::from_bytes::<CursorImage>(&bytes).unwrap(), image);
     }
 
     #[test]

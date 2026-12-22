@@ -13,8 +13,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{debug, trace, warn};
 
-use crate::input::{HeldInputs, MotionReceiver, MotionSender, Release};
-use crate::protocol::{self, Control, Datagram, Motion, PROTOCOL_VERSION};
+use crate::input::{HeldInputs, MotionHistory, MotionReceiver, MotionSender, Release};
+use crate::protocol::{self, Control, Cursor, CursorImage, Datagram, Motion, PROTOCOL_VERSION};
 use crate::video::{self, RateController, VideoParams, VideoSender};
 
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(250);
@@ -98,6 +98,13 @@ pub enum Event {
     WakeAddress(Vec<u8>),
     /// The peer's user took their machine back: control and viewing ended there.
     TakenBack,
+    /// While viewing with `video::DRAWS_CURSOR`: where the peer's pointer is on the display
+    /// shown (fractions scaled to 0..=65535) and which `CursorImage` it looks like. While
+    /// controlling, `pending_*` is the motion (in the peer's points) sent since the peer read
+    /// that position: add it to show where the pointer is about to be.
+    Cursor { x: u16, y: u16, visible: bool, shape: u32, pending_dx: i64, pending_dy: i64 },
+    /// While viewing with `video::DRAWS_CURSOR`: what the peer's pointer looks like.
+    CursorImage(CursorImage),
 }
 
 pub(crate) type EventTx = mpsc::UnboundedSender<Event>;
@@ -138,10 +145,22 @@ impl RxState {
     }
 }
 
+/// Motion sent to the peer, and what of it the peer may not have applied yet.
+#[derive(Default)]
+struct TxMotion {
+    sender: MotionSender,
+    history: MotionHistory,
+}
+
 struct Shared {
     conn: Connection,
     control_tx: mpsc::UnboundedSender<Control>,
-    motion: Mutex<MotionSender>,
+    motion: Mutex<TxMotion>,
+    /// The peer views our screen and draws our pointer itself (`video::DRAWS_CURSOR`).
+    peer_draws_cursor: AtomicBool,
+    cursor_seq: AtomicU64,
+    /// Newest `Cursor::seq` received, to drop reordered positions.
+    last_cursor_seq: AtomicU64,
     controlling: AtomicBool,
     rx: Mutex<RxState>,
     pings: Mutex<HashMap<u64, Instant>>,
@@ -221,6 +240,9 @@ impl Session {
             conn: conn.clone(),
             control_tx,
             motion: Mutex::default(),
+            peer_draws_cursor: AtomicBool::new(false),
+            cursor_seq: AtomicU64::new(0),
+            last_cursor_seq: AtomicU64::new(0),
             controlling: AtomicBool::new(false),
             rx: Mutex::default(),
             pings: Mutex::default(),
@@ -281,7 +303,12 @@ impl Session {
         if !self.is_controlling() {
             return;
         }
-        let m = self.shared.motion.lock().unwrap().add(dx, dy, scroll_x, scroll_y);
+        let m = {
+            let mut tx = self.shared.motion.lock().unwrap();
+            let m = tx.sender.add(dx, dy, scroll_x, scroll_y);
+            tx.history.record(m); // to reconcile the peer's pointer with (`cursor_event`)
+            m
+        };
         let bytes = protocol::encode_datagram(&Datagram::Motion(m));
         if let Err(err) = self.shared.conn.send_datagram(bytes.into()) {
             trace!("datagram unavailable ({err}), sending motion reliably");
@@ -291,14 +318,14 @@ impl Session {
 
     pub fn send_key(&self, code: u16, down: bool) {
         if self.is_controlling() {
-            let motion = self.shared.motion.lock().unwrap().current();
+            let motion = self.shared.motion.lock().unwrap().sender.current();
             self.shared.send(Control::Key { code, down, motion });
         }
     }
 
     pub fn send_button(&self, button: u8, down: bool) {
         if self.is_controlling() {
-            let motion = self.shared.motion.lock().unwrap().current();
+            let motion = self.shared.motion.lock().unwrap().sender.current();
             self.shared.send(Control::Button { button, down, motion });
         }
     }
@@ -397,7 +424,7 @@ impl Session {
 
     pub fn send_wheel(&self, dx: i16, dy: i16) {
         if self.is_controlling() {
-            let motion = self.shared.motion.lock().unwrap().current();
+            let motion = self.shared.motion.lock().unwrap().sender.current();
             self.shared.send(Control::Wheel { dx, dy, motion });
         }
     }
@@ -416,6 +443,61 @@ impl Session {
         if self.is_controlling() {
             self.shared.send(Control::Gesture { kind, phase, value });
         }
+    }
+
+    /// While the peer views our screen and draws our pointer itself: whether positions can
+    /// be sent (they need datagrams). If not, keep the pointer in the picture.
+    pub fn cursor_supported(&self) -> bool {
+        self.shared.hosting.load(Ordering::Acquire)
+            && self.shared.peer_draws_cursor.load(Ordering::Acquire)
+            && self.shared.conn.max_datagram_size().is_some()
+    }
+
+    /// Where our pointer is on the display shared (fractions scaled to 0..=65535), for a
+    /// viewer that draws it itself. Unreliable: send again when it moves, and now and then.
+    /// Returns false if it couldn't go (not supported now: put the pointer in the picture).
+    pub fn send_cursor(&self, x: u16, y: u16, visible: bool, shape: u32) -> bool {
+        if !self.cursor_supported() {
+            return false;
+        }
+        let cursor = Cursor {
+            seq: self.shared.cursor_seq.fetch_add(1, Ordering::Relaxed) + 1,
+            x,
+            y,
+            visible,
+            shape,
+            applied: self.shared.rx.lock().unwrap().motion.applied_seq(),
+        };
+        let bytes = protocol::encode_datagram(&Datagram::Cursor(cursor));
+        match self.shared.conn.send_datagram(bytes.into()) {
+            Ok(()) => true,
+            Err(err) => {
+                trace!("cursor position dropped: {err}");
+                false
+            }
+        }
+    }
+
+    /// What our pointer looks like, for a viewer that draws it itself (reliable, on its own
+    /// stream).
+    pub fn send_cursor_image(&self, image: CursorImage) {
+        if !self.shared.hosting.load(Ordering::Acquire) || !self.shared.peer_draws_cursor.load(Ordering::Acquire) {
+            return;
+        }
+        let conn = self.shared.conn.clone();
+        tokio::spawn(async move {
+            let result = async {
+                let mut send = conn.open_uni().await?;
+                send.set_priority(video::CURSOR_PRIORITY).ok();
+                send.write_all(&[protocol::STREAM_CURSOR]).await?;
+                send.write_all(&postcard::to_stdvec(&image)?).await?;
+                send.finish()?;
+                anyhow::Ok(())
+            };
+            if let Err(err) = result.await {
+                debug!("cursor image not sent: {err:#}");
+            }
+        });
     }
 
     /// Sends one encoded audio packet while the peer views our screen. Dropped when the
@@ -581,11 +663,13 @@ async fn control_loop(shared: Arc<Shared>, mut recv: RecvStream) {
                 }
             }
             Control::VideoStart(params) => {
+                shared.peer_draws_cursor.store(params.codecs & video::DRAWS_CURSOR != 0, Ordering::Release);
                 shared.hosting.store(true, Ordering::Release);
                 let _ = events.send(Event::VideoRequested(params));
                 start_rate_control(&shared, params.bitrate_kbps);
             }
             Control::VideoStop => {
+                shared.peer_draws_cursor.store(false, Ordering::Release);
                 if shared.hosting.swap(false, Ordering::AcqRel) {
                     stop_rate_control(&shared);
                     let _ = events.send(Event::VideoStopped);
@@ -665,9 +749,33 @@ async fn datagram_loop(shared: Arc<Shared>) {
                     let _ = shared.events.send(Event::Microphone(payload));
                 }
             }
+            Ok(Datagram::Cursor(c)) => {
+                if let Some(event) = cursor_event(&shared, c) {
+                    let _ = shared.events.send(event);
+                }
+            }
             Err(err) => warn!("bad datagram: {err:#}"),
         }
     }
+}
+
+/// A host pointer position as an event, brought up to date with the motion sent since the
+/// host read it; None if stale or not viewing.
+fn cursor_event(shared: &Shared, c: Cursor) -> Option<Event> {
+    if !shared.viewing.load(Ordering::Acquire) {
+        return None;
+    }
+    if shared.last_cursor_seq.fetch_max(c.seq, Ordering::AcqRel) >= c.seq {
+        return None; // reordered: a newer position is already shown
+    }
+    let (pending_dx, pending_dy) = if shared.controlling.load(Ordering::Acquire) {
+        let mut tx = shared.motion.lock().unwrap();
+        let current = tx.sender.current();
+        tx.history.pending(c.applied, current)
+    } else {
+        (0, 0)
+    };
+    Some(Event::Cursor { x: c.x, y: c.y, visible: c.visible, shape: c.shape, pending_dx, pending_dy })
 }
 
 async fn heartbeat_loop(shared: Arc<Shared>) {
@@ -786,6 +894,16 @@ async fn uni_loop(shared: Arc<Shared>) {
                     let _ = recv.stop(1u32.into());
                 }
                 protocol::STREAM_FILE => crate::files::receive(recv, shared.events.clone()).await,
+                protocol::STREAM_CURSOR => {
+                    let Ok(bytes) = recv.read_to_end(protocol::MAX_CURSOR_IMAGE_BYTES).await else { return };
+                    match postcard::from_bytes::<CursorImage>(&bytes) {
+                        Ok(image) if shared.viewing.load(Ordering::Acquire) => {
+                            let _ = shared.events.send(Event::CursorImage(image));
+                        }
+                        Ok(_) => {}
+                        Err(err) => warn!("bad cursor image: {err}"),
+                    }
+                }
                 other => warn!("unknown stream kind {other}"),
             }
         });

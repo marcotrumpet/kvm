@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import CoreMedia
+import os
 
 /// Window showing the peer's screen. Decoding and display happen on the GPU through
 /// AVSampleBufferDisplayLayer. Clicking into it takes control of the peer (the hotkey
@@ -45,6 +46,19 @@ final class ScreenViewer: NSObject, NSWindowDelegate {
     private var resizeDebounce: DispatchWorkItem?
     /// The pixel size last reported via `onStreamSettingsChanged`.
     private var requestedSize: CGSize?
+    /// The peer's pointer, drawn here when the peer sends it apart from the picture. Main thread.
+    private var cursor = RemoteCursor()
+    /// Any thread; whether this Mac controls the peer (its motion then moves the pointer).
+    var isControlling: () -> Bool = { false }
+    /// Motion sent from the event tap, not yet applied to `cursor`, and whether there is a
+    /// pointer to move (so the tap doesn't wake the main thread for nothing).
+    private struct UnappliedMotion {
+        var dx = 0.0
+        var dy = 0.0
+        var scheduled = false
+        var cursorShown = false
+    }
+    private let unappliedMotion = OSAllocatedUnfairLock(initialState: UnappliedMotion())
 
     var isOpen: Bool { window != nil }
 
@@ -81,6 +95,7 @@ final class ScreenViewer: NSObject, NSWindowDelegate {
             statsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.updateStats() }
             sized = false
             frames.reset()
+            resetCursor()
             view.status = "Waiting for the screen…"
         }
         window?.title = title
@@ -106,7 +121,73 @@ final class ScreenViewer: NSObject, NSWindowDelegate {
         resizeDebounce?.cancel()
         requestedSize = nil
         view.displayLayer.flushAndRemoveImage()
+        resetCursor()
         onClose?()
+    }
+
+    // MARK: The peer's pointer
+
+    /// Any thread: where the peer's pointer is (when it sends it apart from the picture).
+    func handle(cursor position: RemoteCursorPosition) {
+        DispatchQueue.main.async { [self] in
+            guard window != nil else { return }
+            cursor.controlling = isControlling()
+            cursor.update(position)
+            showCursor()
+        }
+    }
+
+    /// Any thread: what the peer's pointer looks like.
+    func handle(cursorImage image: RemoteCursorImage) {
+        DispatchQueue.main.async { [self] in
+            guard window != nil else { return }
+            cursor.setImage(image)
+            showCursor()
+        }
+    }
+
+    /// Any thread (the event tap's): motion just sent to the peer moves its pointer here
+    /// right away, rather than when its position comes back. Coalesced to one main-thread
+    /// update at a time.
+    func pointerMoved(dx: Int64, dy: Int64) {
+        let schedule = unappliedMotion.withLock { m -> Bool in
+            guard m.cursorShown else { return false }
+            m.dx += Double(dx)
+            m.dy += Double(dy)
+            defer { m.scheduled = true }
+            return !m.scheduled
+        }
+        guard schedule else { return }
+        DispatchQueue.main.async { [self] in
+            let (dx, dy) = unappliedMotion.withLock { m -> (Double, Double) in
+                defer { (m.dx, m.dy, m.scheduled) = (0, 0, false) }
+                return (m.dx, m.dy)
+            }
+            guard window != nil, cursor.isActive else { return }
+            cursor.controlling = isControlling()
+            cursor.moved(dx: dx, dy: dy)
+            showCursor()
+        }
+    }
+
+    /// Main thread: this Mac put the peer's pointer at `point` (fractions of the picture).
+    func cursorJumped(to point: CGPoint) {
+        cursor.controlling = isControlling()
+        cursor.jump(to: point)
+        showCursor()
+    }
+
+    /// Main thread: the stream starts over (a new window, or the connection dropped).
+    func resetCursor() {
+        cursor.reset()
+        showCursor()
+    }
+
+    /// Main thread: draws the pointer as it is now.
+    private func showCursor() {
+        view.cursor = cursor
+        let shown = cursor.isActive
+        unappliedMotion.withLock { $0.cursorShown = shown }
     }
 
     /// Any thread: one encoded frame in ScreenHost's payload format.
@@ -185,7 +266,7 @@ final class ScreenViewer: NSObject, NSWindowDelegate {
         spacer.setContentHuggingPriority(.init(1), for: .horizontal)
         fullScreen.bezelStyle = .accessoryBarAction
         fullScreen.isBordered = false
-        fullScreen.toolTip = "Full screen, one-to-one"
+        fullScreen.toolTip = "Full screen"
         let bar = NSStackView(views: [displayMenu, label, qualityMenu, matchWindow, resizeHost, textSizeMenu, sound, hoverControl, viewOnly, spacer, stats, fullScreen])
         bar.orientation = .horizontal
         bar.spacing = 8
@@ -465,24 +546,30 @@ private final class VideoView: NSView {
     var onDrop: (([URL]) -> Void)?
     /// Size of the stream, to locate the aspect-fit picture inside the view.
     var videoSize = CGSize.zero { didSet { needsLayout = true } }
-    /// One-to-one (full screen): draw the peer's display at one of its pixels per pixel
-    /// here, never larger, centered. `sourcePixels` is that display's native size, so the
-    /// picture keeps its size when the stream's resolution adapts.
+    /// Full screen: the peer's display fills the screen (aspect-fit), pixel-exact when it is
+    /// this screen's size or an integer fraction of it. `sourcePixels` is that display's
+    /// native size, so the picture keeps its size when the stream's resolution adapts.
     var oneToOne = false { didSet { needsLayout = true } }
     var sourcePixels: CGSize? { didSet { needsLayout = true } }
+    /// The peer's pointer, drawn over the picture.
+    private let cursorLayer = RemoteCursorLayer()
+    var cursor = RemoteCursor() { didSet { cursorLayer.show(cursor, in: videoRect, flipped: false) } }
 
     /// Where the picture sits inside the view.
     var videoRect: CGRect {
         let backing = window?.backingScaleFactor ?? 2
         if oneToOne, let source = sourcePixels, source.width > 0, source.height > 0 {
-            let points = CGSize(width: source.width / backing, height: source.height / backing)
-            if points.width <= bounds.width, points.height <= bounds.height {
-                // Whole points keep pixels aligned.
-                let x = ((bounds.width - points.width) / 2).rounded(.down)
-                let y = ((bounds.height - points.height) / 2).rounded(.down)
-                return CGRect(x: x, y: y, width: points.width, height: points.height)
-            }
-            return Self.fit(source, in: bounds) // bigger than this screen: scale down
+            // Fill the screen. Pixel-exact when the peer's display is this screen's size or
+            // an integer fraction of it (each of its pixels then covers k x k of ours).
+            let screen = CGSize(width: bounds.width * backing, height: bounds.height * backing)
+            let k = (min(screen.width / source.width, screen.height / source.height) + 0.001).rounded(.down)
+            let fills = abs(source.width * k - screen.width) <= 1 || abs(source.height * k - screen.height) <= 1
+            guard k >= 1, fills else { return Self.fit(source, in: bounds) }
+            let points = CGSize(width: source.width * k / backing, height: source.height * k / backing)
+            // Whole points keep pixels aligned.
+            let x = ((bounds.width - points.width) / 2).rounded(.down)
+            let y = ((bounds.height - points.height) / 2).rounded(.down)
+            return CGRect(x: x, y: y, width: points.width, height: points.height)
         }
         guard videoSize.width > 0, videoSize.height > 0 else { return bounds }
         return Self.fit(videoSize, in: bounds)
@@ -507,6 +594,7 @@ private final class VideoView: NSView {
         layer?.backgroundColor = NSColor.black.cgColor
         displayLayer.videoGravity = .resizeAspect
         layer?.addSublayer(displayLayer)
+        layer?.addSublayer(cursorLayer)
         label.textColor = .secondaryLabelColor
         label.alignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
@@ -566,6 +654,7 @@ private final class VideoView: NSView {
         CATransaction.setDisableActions(true)
         displayLayer.frame = oneToOne ? videoRect : bounds
         CATransaction.commit()
+        cursorLayer.show(cursor, in: videoRect, flipped: false)
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }

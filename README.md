@@ -16,7 +16,7 @@ real machines so far, see below), plus an iPhone and iPad app that controls a co
 - **Clipboard**: text, rich text, images, and files copied in Finder (pasted on demand).
 - **File sharing**: drop on the menu bar icon or the viewer; permissions, links and app bundles survive.
 - **Screen viewer**: hardware HEVC or H.264, adaptive bitrate and quality, the host's sound,
-  multiple displays, full-screen 1:1, view only (just watch). The host can re-lay out its desktop to the viewer's
+  multiple displays, full screen, view only (just watch). The host can re-lay out its desktop to the viewer's
   size or shape, or add the viewer as an extra screen (iPad, like Sidecar), and draw
   everything bigger or smaller while viewed (easier to tap from an iPad). A Mac whose
   graphics can't keep up can draw at standard resolution while viewed (Settings > This Mac's

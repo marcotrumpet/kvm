@@ -77,6 +77,11 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
     /// Grabbing instead of capturing: main thread; the display it grabs, on `queue`.
     private var grabber: DispatchSourceTimer?
     private var grabbedDisplay: CGDirectDisplayID = 0
+    /// The viewer draws the pointer itself: it is left out of the capture and sent on its
+    /// own (`CursorSource`). Main thread; `capturesCursor` is its opposite, on `queue`.
+    private var sendsCursor = false
+    private var capturesCursor = true
+    private lazy var cursor = CursorSource(core: core) { [weak self] in self?.capturedDisplay ?? CGMainDisplayID() }
 
     init(core: Core) {
         self.core = core
@@ -96,6 +101,7 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         if stream != nil || grabber != nil {
             // Already streaming: the viewer changed its settings, window size or display.
             let display = target(for: params)
+            updateCursor(params)
             if display != capturedDisplay {
                 switchDisplay(to: display, params: params)
             } else {
@@ -161,6 +167,8 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         grabber?.cancel()
         grabber = nil
         capturedDisplay = 0
+        cursor.stop()
+        sendsCursor = false
         VirtualDisplay.shared.remove(owner: self)
         stream?.stopCapture { _ in }
         audioQueue.async { [self] in audioEncoder.reset() }
@@ -293,12 +301,15 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         let display = try await ScreenHost.scDisplay(target(for: params))
         guard attempt == self.attempt else { return false }
         capturedDisplay = display.displayID
+        sendsCursor = wantsCursorSent(params)
+        let capturesCursor = !sendsCursor
         // Native pixel size, scaled down to fit what the viewer asked for.
         let native = ScreenHost.nativeSize(of: display)
         let full = ScreenHost.fit(native, params)
         let start = queue.sync { () -> Level in
             wantsHEVC = params.hevc
             wantsAudio = params.audio
+            self.capturesCursor = capturesCursor
             nativeSize = native
             fullSize = full
             prefer = params.prefer
@@ -309,7 +320,8 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         }
         let width = Int(full.width * start.scale) & ~1
         let height = Int(full.height * start.scale) & ~1
-        let config = ScreenHost.configuration(width: width, height: height, fps: start.fps, audio: params.audio)
+        let config = ScreenHost.configuration(width: width, height: height, fps: start.fps, audio: params.audio,
+                                              cursor: capturesCursor)
 
         let encoder = try queue.sync { try makeEncoder(width: width, height: height) }
         queue.sync {
@@ -331,9 +343,30 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
             return false
         }
         self.stream = stream
+        if sendsCursor { cursor.start() }
         Log.info("screen sharing started: \(width)x\(height) @ \(start.fps) fps, \(targetKbps) kbit/s (up to \(params.bitrateKbps))"
-                 + "\(params.hevc ? ", HEVC if available" : "")\(params.audio ? ", with sound" : "")")
+                 + "\(params.hevc ? ", HEVC if available" : "")\(params.audio ? ", with sound" : "")"
+                 + "\(sendsCursor ? ", pointer drawn by the viewer" : "")")
         return true
+    }
+
+    /// Main thread: whether to leave the pointer out of the picture and send it on its own:
+    /// when the viewer draws it and the link carries its positions. Not at the login window,
+    /// whose grabs draw it in.
+    private func wantsCursorSent(_ params: VideoParams) -> Bool {
+        params.drawsCursor && !ScreenHost.grabsDisplay && core.cursorSupported
+    }
+
+    /// Main thread, while streaming: the viewer asked anew. It may have no pointer image
+    /// (a new window), or no longer draw the pointer.
+    private func updateCursor(_ params: VideoParams) {
+        guard grabber == nil else { return }
+        let sends = wantsCursorSent(params)
+        if sends { cursor.start() } else { cursor.stop() }
+        guard sends != sendsCursor else { return }
+        sendsCursor = sends
+        Log.info(sends ? "the viewer draws the pointer" : "the pointer is in the picture again")
+        queue.async { [self] in capturesCursor = !sends } // applied by `reconfigure`, which follows
     }
 
     /// Any thread: the core adapted the bitrate to the link.
@@ -416,7 +449,7 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         load.fps(upTo: rung.fps, pixels: pixels(of: rung))
     }
 
-    private static func configuration(width: Int, height: Int, fps: Int, audio: Bool) -> SCStreamConfiguration {
+    private static func configuration(width: Int, height: Int, fps: Int, audio: Bool, cursor: Bool) -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
         config.capturesAudio = audio
         config.sampleRate = Int(AudioStream.sampleRate)
@@ -426,7 +459,7 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         config.height = height
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        config.showsCursor = true
+        config.showsCursor = cursor
         config.queueDepth = 5 // two being encoded, the last one kept, and room for the next
         return config
     }
@@ -452,7 +485,7 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
             VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: fps as CFNumber)
         }
         Log.info("screen sharing quality -> \(width)x\(height) @ \(fps) fps for \(targetKbps) kbit/s\(fps < rung.fps ? " (as fast as this Mac encodes)" : "")")
-        let config = ScreenHost.configuration(width: width, height: height, fps: fps, audio: wantsAudio)
+        let config = ScreenHost.configuration(width: width, height: height, fps: fps, audio: wantsAudio, cursor: capturesCursor)
         DispatchQueue.main.async { [self] in
             stream?.updateConfiguration(config) { error in
                 if let error { Log.warn("changing capture settings: \(error)") }

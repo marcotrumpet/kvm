@@ -661,6 +661,21 @@ impl Link {
         self.with(|s| s.send_audio(payload))
     }
 
+    /// See [`Session::cursor_supported`].
+    pub fn cursor_supported(&self) -> bool {
+        self.session().is_some_and(|s| s.cursor_supported())
+    }
+
+    /// See [`Session::send_cursor`].
+    pub fn send_cursor(&self, x: u16, y: u16, visible: bool, shape: u32) -> bool {
+        self.session().is_some_and(|s| s.send_cursor(x, y, visible, shape))
+    }
+
+    /// See [`Session::send_cursor_image`].
+    pub fn send_cursor_image(&self, image: crate::protocol::CursorImage) {
+        self.with(|s| s.send_cursor_image(image))
+    }
+
     pub fn send_microphone(&self, payload: Vec<u8>) {
         self.with(|s| s.send_microphone(payload))
     }

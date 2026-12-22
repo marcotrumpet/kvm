@@ -42,6 +42,9 @@ final class RemoteViewController: UIViewController {
     private var cancellables: Set<AnyCancellable> = []
     private var frames = VideoFrames()
     private var requestedSize: CGSize?
+    /// The computer's pointer, drawn over the picture when it sends it apart from it, and
+    /// moved by this device's own motion right away.
+    private var cursor = RemoteCursor()
 
     private var screenOn = Prefs.screenOn
     /// How the computer's display follows this screen: not at all, its main display taking
@@ -181,6 +184,7 @@ final class RemoteViewController: UIViewController {
             } else {
                 updateStatus()
             }
+            if link != .connected { resetCursor() } // it is sent again on reconnecting
         }.store(in: &cancellables)
         model.$latencyMs.combineLatest(model.$direct).receive(on: RunLoop.main).sink { [weak self] ms, direct in
             var parts: [String] = []
@@ -337,7 +341,30 @@ final class RemoteViewController: UIViewController {
         params.audio = sound
         model.view(params) { [weak self] data in
             DispatchQueue.main.async { self?.enqueue(data) }
+        } cursor: { [weak self] change in
+            DispatchQueue.main.async { self?.cursorChanged(change) }
         }
+    }
+
+    /// Whether this device's motion moves the computer's pointer.
+    private var controlling: Bool { model.link == .connected && !Prefs.viewOnly }
+
+    private func cursorChanged(_ change: RemoteCursorChange) {
+        guard screenOn, requestedSize != nil else { return }
+        cursor.controlling = controlling
+        switch change {
+        case .position(let p):
+            cursor.update(p)
+            if cursor.controlling, p.visible, let position = cursor.position { model.pointerReported(at: position) }
+        case .image(let image):
+            cursor.setImage(image)
+        }
+        videoView.cursor = cursor
+    }
+
+    private func resetCursor() {
+        cursor.reset()
+        videoView.cursor = cursor
     }
 
     private func stopVideo() {
@@ -345,6 +372,7 @@ final class RemoteViewController: UIViewController {
         waitingSince = nil
         model.stopViewing()
         frames.reset()
+        resetCursor()
         videoView.renderer.flush(removingDisplayedImage: true, completionHandler: nil)
         videoView.videoSize = .zero
         resetZoom()
@@ -402,6 +430,11 @@ final class RemoteViewController: UIViewController {
     private func movePointer(_ dx: CGFloat, _ dy: CGFloat) {
         guard dx != 0 || dy != 0 else { return }
         model.movePointer(dx: Int64(dx), dy: Int64(dy))
+        if cursor.isActive {
+            cursor.controlling = controlling
+            cursor.moved(dx: Double(Int64(dx)), dy: Double(Int64(dy)))
+            videoView.cursor = cursor
+        }
         followPointer()
     }
 
@@ -1382,6 +1415,9 @@ final class RemoteViewController: UIViewController {
     private func point(at p: CGPoint) {
         guard let f = fraction(at: p) else { return }
         model.point(at: f)
+        cursor.controlling = controlling
+        cursor.jump(to: f)
+        videoView.cursor = cursor
     }
 
     // MARK: Keys
@@ -1580,12 +1616,22 @@ private final class VideoView: UIView {
     var displayLayer: AVSampleBufferDisplayLayer { layer as! AVSampleBufferDisplayLayer }
     var renderer: AVSampleBufferVideoRenderer { displayLayer.sampleBufferRenderer }
     /// The stream's size, to locate the aspect-fit picture.
-    var videoSize = CGSize.zero
+    var videoSize = CGSize.zero { didSet { setNeedsLayout() } }
+    /// The computer's pointer, drawn over the picture (zoomed with it).
+    private let cursorLayer = RemoteCursorLayer()
+    var cursor = RemoteCursor() { didSet { cursorLayer.show(cursor, in: pictureRect, flipped: true) } }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         displayLayer.videoGravity = .resizeAspect
         backgroundColor = .black
+        cursorLayer.contentsScale = UIScreen.main.scale
+        layer.addSublayer(cursorLayer)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        cursorLayer.show(cursor, in: pictureRect, flipped: true)
     }
 
     required init?(coder: NSCoder) { fatalError() }

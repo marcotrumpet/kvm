@@ -58,6 +58,8 @@ final class AppModel: ObservableObject {
     /// class: a bare closure in the lock's generic state gained reabstraction thunks on every
     /// `withLock` (two per frame), and freeing thousands of them overflowed the stack.
     private let frameSink = OSAllocatedUnfairLock<FrameSink?>(initialState: nil)
+    /// Where the computer's pointer is and how it looks, while viewing (core thread).
+    private let cursorSink = OSAllocatedUnfairLock<CursorSink?>(initialState: nil)
     /// What we asked the computer to stream, re-sent after reconnecting.
     private var videoParams: VideoParams?
     private let audio = AudioPlayer()
@@ -223,9 +225,11 @@ final class AppModel: ObservableObject {
 
     // MARK: Screen
 
-    /// Starts (or updates) the stream; `sink` gets each frame on the core's thread.
-    func view(_ params: VideoParams, sink: @escaping (Data) -> Void) {
+    /// Starts (or updates) the stream; `sink` gets each frame on the core's thread, and
+    /// `cursor` the computer's pointer, when it sends it apart from the picture.
+    func view(_ params: VideoParams, sink: @escaping (Data) -> Void, cursor: @escaping (RemoteCursorChange) -> Void) {
         frameSink.withLock { $0 = FrameSink(send: sink) }
+        cursorSink.withLock { $0 = CursorSink(send: cursor) }
         var params = params
         params.display = selectedDisplay
         requestVideo(params)
@@ -238,6 +242,7 @@ final class AppModel: ObservableObject {
 
     func stopViewing() {
         frameSink.withLock { $0 = nil }
+        cursorSink.withLock { $0 = nil }
         audio.stop()
         videoParams = nil
         displays = []
@@ -258,6 +263,12 @@ final class AppModel: ObservableObject {
         core?.sendMotion(dx: dx, dy: dy)
         guard !Prefs.viewOnly, let p = pointer, let b = shownDisplay?.bounds, b.width > 0, b.height > 0 else { return }
         pointer = CGPoint(x: min(max(p.x + CGFloat(dx) / b.width, 0), 1), y: min(max(p.y + CGFloat(dy) / b.height, 0), 1))
+    }
+
+    /// The computer says where its pointer is (fractions of the display shown), counting
+    /// the motion still on its way: better than adding up the motion sent.
+    func pointerReported(at p: CGPoint) {
+        if !Prefs.viewOnly, videoParams != nil { pointer = p }
     }
 
     /// Puts the computer's pointer at a spot on the display shown (fractions of it).
@@ -338,6 +349,10 @@ final class AppModel: ObservableObject {
         switch event {
         case .videoFrame(let data, _):
             frameSink.withLock { $0 }?.send(data)
+        case .cursor(let position):
+            cursorSink.withLock { $0 }?.send(.position(position))
+        case .cursorImage(let image):
+            cursorSink.withLock { $0 }?.send(.image(image))
         case .audio(let data):
             if videoParams?.audio == true { audio.handle(data) }
         case .takenBack:
@@ -398,6 +413,20 @@ final class AppModel: ObservableObject {
         default:
             break // this device is never controlled and never hosts its screen
         }
+    }
+}
+
+/// The computer's pointer, sent apart from the picture.
+enum RemoteCursorChange {
+    case position(RemoteCursorPosition)
+    case image(RemoteCursorImage)
+}
+
+private final class CursorSink: @unchecked Sendable {
+    let send: (RemoteCursorChange) -> Void
+
+    init(send: @escaping (RemoteCursorChange) -> Void) {
+        self.send = send
     }
 }
 

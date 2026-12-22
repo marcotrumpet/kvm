@@ -24,7 +24,8 @@ enum {
     KVM_EV_CONSUMER = 12,     // a = USB HID consumer usage (page 0x0C), flag = down
     KVM_EV_WHEEL = 13,        // mouse wheel notches: a = dx, b = dy
     KVM_EV_VIDEO_REQUESTED = 14, // start (or update) streaming: a = display << 32 | max_width << 16 | max_height,
-                                 // b = text_size << 58 | audio << 57 | hevc << 56 | fit_host << 48 | prefer << 40 | fps << 32 | kbps
+                                 // b = draws_cursor << 60 | text_size << 58 | audio << 57 | hevc << 56 | fit_host << 48
+                                 //     | prefer << 40 | fps << 32 | kbps
     KVM_EV_VIDEO_STOPPED = 15,
     KVM_EV_KEYFRAME_REQUESTED = 16,
     KVM_EV_VIDEO_FRAME = 17,  // data/data_len = encoded frame, flag = keyframe
@@ -44,6 +45,14 @@ enum {
     KVM_EV_WAKE_ADDRESS = 43, // data/data_len = the peer's MAC (6 bytes), for kvm_wake
     KVM_EV_TAKEN_BACK = 44,   // the peer's user took their machine back: stop controlling and viewing
     KVM_EV_MICROPHONE = 45,   // while controlled: data/data_len = one encoded packet of the peer's microphone
+    KVM_EV_CURSOR = 46,       // viewing with codecs bit 1: the peer's pointer on the display shown,
+                              // a = shape << 32 | y << 16 | x (x, y in 0..65535), flag = visible,
+                              // b = pending_dy << 32 | (uint32)pending_dx: while controlling, the
+                              // motion (int32, peer points) sent since the peer read the position
+    KVM_EV_CURSOR_IMAGE = 47, // viewing with codecs bit 1: the peer's pointer looks like data/data_len (PNG),
+                              // a = height << 48 | width << 32 | hot_y << 16 | hot_x (hotspot in its
+                              // pixels, size in the peer's points), b = display_height << 48 |
+                              // display_width << 32 | shape (the display shown, in points)
     // File transfers; `id` is the transfer id (decimal). For receive events, flag = the
     // files were copied on the peer (cached for pasting in <clipboard dir>/<id>/).
     KVM_EV_FILE_SEND_PROGRESS = 31,    // a = bytes sent, b = total
@@ -123,7 +132,8 @@ void kvm_send_gesture(const KvmNode *node, uint8_t kind, uint8_t phase, int32_t 
 // prefer: 0 balanced, 1 keep resolution (drop frame rate first), 2 keep frame rate.
 // fit_host: re-lay out the host's main display instead of scaling: 1 at max_width x max_height,
 // 2 at that aspect ratio but the host's own pixel count, 3 an extra display of that shape
-// next to the host's own (0: off). codecs: bit 0 = the viewer decodes HEVC. audio: also
+// next to the host's own (0: off). codecs: bit 0 = the viewer decodes HEVC; bit 1 = it draws
+// the host's pointer itself (KVM_EV_CURSOR, KVM_EV_CURSOR_IMAGE). audio: also
 // stream the host's sound (KVM_EV_AUDIO). text_size: how big the host draws its main display
 // while viewed: 0 default, 1 smaller (80%), 2 larger (125%), 3 largest (150%).
 // Calling again while streaming updates the stream in place.
@@ -138,6 +148,14 @@ void kvm_send_display_list(const KvmNode *node, const uint8_t *data, size_t len)
 void kvm_confine(const KvmNode *node, uint32_t display, uint8_t edges); // 0xFFFFFFFF, 0: not confined
 void kvm_edge_exit(const KvmNode *node, uint8_t edge, uint16_t along, uint32_t display);
 void kvm_audio_send(const KvmNode *node, const uint8_t *data, size_t len); // copies data; dropped without datagrams
+// While viewed by a peer that draws the pointer itself (codecs bit 1): capture without the
+// pointer while kvm_cursor_supported is true, and send its position (x, y in 0..65535 of the
+// display shared) when it moves and a few times a second, and its image when it changes.
+bool kvm_cursor_supported(const KvmNode *node);
+bool kvm_send_cursor(const KvmNode *node, uint16_t x, uint16_t y, bool visible, uint32_t shape);
+void kvm_send_cursor_image(const KvmNode *node, uint32_t shape, uint16_t hot_x, uint16_t hot_y,
+                           uint16_t width, uint16_t height, uint16_t display_width,
+                           uint16_t display_height, const uint8_t *png, size_t len); // copies png
 void kvm_microphone_send(const KvmNode *node, const uint8_t *data, size_t len); // while controlling; like kvm_audio_send
 
 // Lock, wake and take back.

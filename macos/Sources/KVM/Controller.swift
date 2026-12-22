@@ -410,6 +410,9 @@ final class PeerLink {
             updateHoverRect()
         }
         viewer.onClick = { [unowned self] point in controlFromViewer(at: point) }
+        viewer.isControlling = { [unowned self] in controller.isControlling(self) }
+        // The peer's pointer in the viewer follows this Mac's motion without waiting for it.
+        core.onPointerMotion = { [unowned self] dx, dy in viewer.pointerMoved(dx: dx, dy: dy) }
         // Turning view only on while controlling from the viewer hands control back.
         viewer.onViewOnlyChanged = { [unowned self] in
             if Settings.viewerViewOnly, entry.withLock({ $0 }) == .viewer {
@@ -574,6 +577,7 @@ final class PeerLink {
         entry.withLock { $0 = .viewer }
         core.pointerAbs(x: point.x, y: point.y, display: viewer.selectedDisplay)
         core.confine(display: viewer.selectedDisplay, edges: Edge.all)
+        viewer.cursorJumped(to: point)
     }
 
     /// Any thread.
@@ -646,6 +650,10 @@ final class PeerLink {
             DispatchQueue.main.async { self.files.handle(event) }
         case .videoFrame(let data, let keyframe):
             viewer.handle(frame: data, keyframe: keyframe)
+        case .cursor(let position):
+            viewer.handle(cursor: position)
+        case .cursorImage(let image):
+            viewer.handle(cursorImage: image)
         case .audio(let data):
             if Settings.viewerAudio { audio.handle(data) }
         case .microphone(let data):
@@ -755,6 +763,7 @@ final class PeerLink {
                 self.updateHoverRect()
                 self.screenHost.stop()
                 self.audio.stop()
+                self.viewer.resetCursor() // the peer may come back without sending it
                 if self.state.viewingPeer { self.viewer.setStatus("Disconnected, reconnecting…") }
             }
         }

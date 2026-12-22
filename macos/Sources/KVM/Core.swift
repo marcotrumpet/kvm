@@ -46,6 +46,10 @@ enum CoreEvent {
     case takenBack
     /// One encoded packet of the peer's microphone, while it controls this machine.
     case microphone(Data)
+    /// While viewing with `VideoParams.drawsCursor`: where the peer's pointer is.
+    case cursor(RemoteCursorPosition)
+    /// While viewing with `VideoParams.drawsCursor`: what the peer's pointer looks like.
+    case cursorImage(RemoteCursorImage)
 }
 
 /// Machine-level events: discovery on this network and pairing. Background thread.
@@ -78,6 +82,9 @@ struct VideoParams: Equatable {
     var audio = false
     /// How big the host draws its main display while viewed.
     var textSize = TextSize.standard
+    /// The viewer draws the host's pointer itself (`CoreEvent.cursor`), so the host leaves
+    /// it out of the picture. Hosts that predate it keep it in the picture.
+    var drawsCursor = true
 }
 
 /// The resolution the host's main display has while viewed, relative to its default (see
@@ -356,7 +363,12 @@ final class Core {
 
     func sendMotion(dx: Int64, dy: Int64, scrollX: Int64 = 0, scrollY: Int64 = 0) {
         kvm_send_motion(node, dx, dy, scrollX, scrollY)
+        if dx != 0 || dy != 0 { onPointerMotion?(dx, dy) }
     }
+
+    /// Any thread: pointer motion was just sent to the peer (for a viewer drawing the peer's
+    /// pointer, to move it right away). Set once, before input starts.
+    var onPointerMotion: ((Int64, Int64) -> Void)?
 
     func sendKey(hid: UInt16, down: Bool) { kvm_send_key(node, hid, down) }
     func sendButton(_ button: Int, down: Bool) { kvm_send_button(node, UInt8(clamping: button), down) }
@@ -372,7 +384,29 @@ final class Core {
     func requestVideo(_ p: VideoParams) {
         kvm_video_request(node, UInt16(clamping: p.maxWidth), UInt16(clamping: p.maxHeight),
                           UInt8(clamping: p.fps), UInt32(clamping: p.bitrateKbps), UInt8(p.prefer.rawValue), p.display,
-                          p.fitHost.rawValue, p.hevc ? 1 : 0, p.audio, p.textSize.rawValue)
+                          p.fitHost.rawValue, (p.hevc ? 1 : 0) | (p.drawsCursor ? 2 : 0), p.audio, p.textSize.rawValue)
+    }
+
+    /// While the peer views this screen: whether it draws the pointer itself and positions
+    /// reach it. Then capture without the pointer and send it with `sendCursor`.
+    var cursorSupported: Bool { kvm_cursor_supported(node) }
+
+    /// Where the pointer is on the display shared (0...1), and which image it shows. False
+    /// if it couldn't go: put the pointer back in the picture.
+    @discardableResult
+    func sendCursor(x: Double, y: Double, visible: Bool, shape: UInt32) -> Bool {
+        let scale = { (v: Double) in UInt16(clamping: Int((min(max(v, 0), 1) * 65535).rounded())) }
+        return kvm_send_cursor(node, scale(x), scale(y), visible, shape)
+    }
+
+    func sendCursorImage(_ image: RemoteCursorImage) {
+        image.png.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            let u16 = { (v: CGFloat) in UInt16(clamping: Int(v.rounded())) }
+            kvm_send_cursor_image(node, image.shape, u16(image.hotSpot.x), u16(image.hotSpot.y),
+                                  u16(image.size.width), u16(image.size.height),
+                                  u16(image.displaySize.width), u16(image.displaySize.height), base, raw.count)
+        }
     }
 
     /// While the peer views this screen with audio: one encoded packet.
@@ -509,7 +543,8 @@ private extension CoreEvent {
                 display: UInt32(truncatingIfNeeded: e.a >> 32),
                 fitHost: HostFit(rawValue: UInt8(truncatingIfNeeded: e.b >> 48)) ?? .off,
                 hevc: (e.b >> 56) & 1 == 1, audio: (e.b >> 57) & 1 == 1,
-                textSize: TextSize(rawValue: UInt8(truncatingIfNeeded: (e.b >> 58) & 3)) ?? .standard))
+                textSize: TextSize(rawValue: UInt8(truncatingIfNeeded: (e.b >> 58) & 3)) ?? .standard,
+                drawsCursor: (e.b >> 60) & 1 == 1))
         case KVM_EV_VIDEO_STOPPED: self = .videoStopped
         case KVM_EV_KEYFRAME_REQUESTED: self = .keyframeRequested
         case KVM_EV_VIDEO_FRAME:
@@ -532,6 +567,17 @@ private extension CoreEvent {
         case KVM_EV_WAKE_ADDRESS: self = .wakeAddress(e.data.map { Data(bytes: $0, count: e.data_len) } ?? Data())
         case KVM_EV_TAKEN_BACK: self = .takenBack
         case KVM_EV_MICROPHONE: self = .microphone(e.data.map { Data(bytes: $0, count: e.data_len) } ?? Data())
+        case KVM_EV_CURSOR:
+            self = .cursor(RemoteCursorPosition(
+                x: Double(UInt16(truncatingIfNeeded: e.a)) / 65535, y: Double(UInt16(truncatingIfNeeded: e.a >> 16)) / 65535,
+                visible: e.flag, shape: UInt32(truncatingIfNeeded: e.a >> 32),
+                pendingDx: Double(Int32(truncatingIfNeeded: e.b)), pendingDy: Double(Int32(truncatingIfNeeded: e.b >> 32))))
+        case KVM_EV_CURSOR_IMAGE:
+            let u16 = { (v: Int64) in CGFloat(UInt16(truncatingIfNeeded: v)) }
+            self = .cursorImage(RemoteCursorImage(
+                shape: UInt32(truncatingIfNeeded: e.b), png: e.data.map { Data(bytes: $0, count: e.data_len) } ?? Data(),
+                hotSpot: CGPoint(x: u16(e.a), y: u16(e.a >> 16)), size: CGSize(width: u16(e.a >> 32), height: u16(e.a >> 48)),
+                displaySize: CGSize(width: u16(e.b >> 32), height: u16(e.b >> 48))))
         default:
             let transfer = e.id.flatMap { UInt64(String(cString: $0)) } ?? 0
             switch Int(e.kind) {

@@ -28,6 +28,8 @@ const MAX_IN_FLIGHT: usize = 6;
 /// Below the control stream's priority.
 const VIDEO_PRIORITY: i32 = -10;
 pub(crate) const CONTROL_PRIORITY: i32 = 10;
+/// Cursor images: after input, before everything else (they are small and rare).
+pub(crate) const CURSOR_PRIORITY: i32 = 0;
 pub(crate) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// How long a later frame waits for a missing earlier one before the gap counts as loss.
 const GAP_TIMEOUT: Duration = Duration::from_millis(40);
@@ -70,7 +72,10 @@ pub struct VideoParams {
     /// host's own number of pixels (so a zoomed-in viewer can ask for more); 0 off. Ignored
     /// for other displays. (A `u8` that was a `bool`: same encoding for 0 and 1.)
     pub fit_host: u8,
-    /// Codecs the viewer decodes besides H.264: bit 0 HEVC.
+    /// Codecs the viewer decodes besides H.264: bit 0 HEVC (`CODEC_HEVC`). Bit 1
+    /// (`DRAWS_CURSOR`) isn't a codec: the viewer draws the host's pointer itself from
+    /// `Datagram::Cursor` and `CursorImage`, so the host may leave it out of the picture.
+    /// Hosts that predate it ignore the bit and keep drawing the pointer into the picture.
     pub codecs: u8,
     /// Also stream the host's sound (as `Datagram::Audio`).
     pub audio: bool,
@@ -78,6 +83,10 @@ pub struct VideoParams {
     /// with a virtual display, whatever `fit_host` is): `TEXT_SIZE_*`.
     pub text_size: u8,
 }
+
+/// `VideoParams::codecs` bits.
+pub const CODEC_HEVC: u8 = 1 << 0;
+pub const DRAWS_CURSOR: u8 = 1 << 1;
 
 pub const TEXT_SIZE_DEFAULT: u8 = 0;
 /// 80% of the default size: more room.
@@ -170,17 +179,50 @@ async fn send_frame(conn: &Connection, seq: u64, keyframe: bool, payload: &[u8])
 /// Multiplicative-increase / multiplicative-decrease on the encoder bitrate. Congestion
 /// shows up as frames waiting longer to be delivered than the best case (queues filling)
 /// for more than a moment, or as frames skipped for having too many in flight.
+///
+/// Climbing until that happens and then cutting by a quarter makes a sawtooth: every few
+/// seconds the link overshoots and frames arrive 100 ms late. So the controller also
+/// - stops climbing while delivery creeps above the baseline (the queue starts to build
+///   well before it is long enough to count as congestion), and steps back a little if the
+///   creep persists;
+/// - remembers the rate where the link last overshot (`ceiling`): it climbs quickly to a
+///   margin below it, then only very slowly, and probes past it only after a long calm.
 pub(crate) struct RateController {
     kbps: f64,
     max_kbps: f64,
     /// Best mean delivery time seen: the path's baseline without queueing. Drifts up
     /// slowly so a path change (e.g. relay to direct and back) is re-learned.
     base_ms: Option<f64>,
+    /// The previous tick's mean delivery time: creep counts only when two ticks in a row
+    /// show it, so one jittery tick doesn't stop the climb.
+    last_mean_ms: Option<f64>,
     hold_until: Option<Instant>,
     delayed_ticks: u32,
+    creeping_ticks: u32,
     /// No congestion seen yet: probe upwards quickly.
     slow_start: bool,
+    /// The rate at which the link last showed congestion or persistent creep.
+    ceiling: Option<f64>,
+    /// Since when the link has been calm (no creep) while at the ceiling's margin.
+    calm_since: Option<Instant>,
 }
+
+/// Extra delivery delay over the baseline, on two ticks in a row, at which climbing stops.
+const CREEP_MS: f64 = 15.0;
+/// ... and at which the rate steps back a little.
+const CREEP_BACKOFF_MS: f64 = 25.0;
+/// Ticks of creep above `CREEP_BACKOFF_MS` before stepping back (each already needs two
+/// measurements over it).
+const CREEP_TICKS: u32 = 1;
+const CREEP_DECREASE: f64 = 0.92;
+/// Climb at the normal pace up to this fraction of the ceiling...
+const CEILING_MARGIN: f64 = 0.9;
+/// ... then at this pace, up to the ceiling itself.
+const NEAR_CEILING_INCREASE: f64 = 1.01;
+/// Calm at the ceiling for this long: raise it a little and try for more.
+const CEILING_PROBE_AFTER: Duration = Duration::from_secs(10);
+const CEILING_PROBE: f64 = 1.08;
+const HOLD_AFTER_CREEP: Duration = Duration::from_secs(1);
 
 impl RateController {
     pub fn new(max_kbps: u32) -> RateController {
@@ -189,9 +231,13 @@ impl RateController {
             kbps: (START_KBPS as f64).min(max_kbps),
             max_kbps,
             base_ms: None,
+            last_mean_ms: None,
             hold_until: None,
             delayed_ticks: 0,
+            creeping_ticks: 0,
             slow_start: true,
+            ceiling: None,
+            calm_since: None,
         }
     }
 
@@ -203,6 +249,9 @@ impl RateController {
     pub fn tick(&mut self, stats: LinkStats, now: Instant) -> Option<u32> {
         let before = self.kbps;
         let mut congested = stats.refused >= BUSY_THRESHOLD;
+        // Delivery over the baseline on this tick and the one before (the smaller of the
+        // two, so a single spike doesn't count).
+        let mut creep = 0.0;
         if let Some(mean) = stats.mean_delivery_ms {
             let base = self.base_ms.map_or(mean, |b| b.min(mean) * 1.002);
             self.base_ms = Some(base);
@@ -213,26 +262,78 @@ impl RateController {
                 self.delayed_ticks = 0;
             }
             congested |= self.delayed_ticks >= DELAY_TICKS;
+            if let Some(last) = self.last_mean_ms {
+                creep = (mean.min(last) - base).max(0.0);
+            }
+        }
+        self.last_mean_ms = stats.mean_delivery_ms;
+        let base = self.base_ms.unwrap_or(0.0);
+        let creep_limit = CREEP_MS.max(base * 0.25);
+        let backoff_limit = CREEP_BACKOFF_MS.max(base * 0.4);
+        if creep > backoff_limit {
+            self.creeping_ticks += 1;
+        } else {
+            self.creeping_ticks = 0;
+        }
+        if creep > creep_limit {
+            self.calm_since = None;
         }
         if congested {
+            self.ceiling = Some(before);
             self.kbps = (self.kbps * DECREASE).max(MIN_KBPS as f64);
             self.hold_until = Some(now + HOLD_AFTER_DECREASE);
             self.delayed_ticks = 0;
+            self.creeping_ticks = 0;
             self.slow_start = false;
-        } else if self.hold_until.is_none_or(|t| now >= t) && stats.mean_delivery_ms.is_some() {
-            // Only probe upwards while frames are actually flowing.
-            let factor = if self.slow_start { SLOW_START_INCREASE } else { INCREASE };
-            self.kbps = (self.kbps * factor).min(self.max_kbps);
+            self.calm_since = None;
+            // The queue drains at the lower rate: what was measured before says nothing now.
+            self.last_mean_ms = None;
+        } else if self.creeping_ticks >= CREEP_TICKS {
+            // The queue keeps growing: step back before it counts as congestion.
+            self.ceiling = Some(before);
+            self.kbps = (self.kbps * CREEP_DECREASE).max(MIN_KBPS as f64);
+            self.hold_until = Some(now + HOLD_AFTER_CREEP);
+            self.creeping_ticks = 0;
+            self.slow_start = false;
+            self.last_mean_ms = None;
+        } else if self.hold_until.is_none_or(|t| now >= t)
+            && stats.mean_delivery_ms.is_some()
+            && creep <= creep_limit
+        {
+            // Only probe upwards while frames are actually flowing and arrive on time.
+            self.kbps = self.climb(now);
         }
         let changed = (self.kbps - before).abs() / before > 0.04;
         if changed {
             info!(
-                "video bitrate {} -> {} kbit/s (busy {}, delivery {:?} ms, base {:?} ms)",
+                "video bitrate {} -> {} kbit/s (busy {}, delivery {:?} ms, base {:?} ms, ceiling {:?})",
                 before as u32, self.kbps as u32, stats.refused, stats.mean_delivery_ms.map(|m| m.round()),
-                self.base_ms.map(|b| b.round())
+                self.base_ms.map(|b| b.round()), self.ceiling.map(|c| c as u32)
             );
         }
         changed.then(|| self.kbps as u32)
+    }
+
+    /// The next rate up: fast in slow start and far below the ceiling, slowly near it, and
+    /// past it only after a long calm there.
+    fn climb(&mut self, now: Instant) -> f64 {
+        let factor = if self.slow_start { SLOW_START_INCREASE } else { INCREASE };
+        let Some(ceiling) = self.ceiling else {
+            return (self.kbps * factor).min(self.max_kbps);
+        };
+        let margin = ceiling * CEILING_MARGIN;
+        if self.kbps < margin {
+            self.calm_since = None;
+            return (self.kbps * factor).min(margin).min(self.max_kbps);
+        }
+        let calm_since = *self.calm_since.get_or_insert(now);
+        if now.duration_since(calm_since) >= CEILING_PROBE_AFTER {
+            // A while at the top without trouble: the link may carry more now.
+            self.ceiling = Some(ceiling * CEILING_PROBE);
+            self.calm_since = Some(now);
+        }
+        let ceiling = self.ceiling.unwrap_or(ceiling);
+        (self.kbps * NEAR_CEILING_INCREASE).min(ceiling).min(self.max_kbps).max(self.kbps)
     }
 }
 
@@ -411,6 +512,117 @@ mod tests {
         t += HOLD_AFTER_DECREASE;
         assert!(rc.tick(flowing(30.0), t).is_some());
         assert!(rc.kbps() > 30_000 && rc.kbps() < 33_000);
+    }
+
+    /// A link that carries `capacity_kbps`: delivery barely moves well below it, creeps up
+    /// as the rate nears it, and jumps once the queue overflows (as in the logs: 6 ms base,
+    /// 20-40 ms close to the limit, over 100 ms beyond it).
+    fn delivery_ms(kbps: u32, capacity_kbps: f64) -> f64 {
+        let r = kbps as f64 / capacity_kbps;
+        if r <= 0.85 {
+            6.0 + 10.0 * r
+        } else if r <= 1.0 {
+            14.5 + (r - 0.85) / 0.15 * 25.0
+        } else {
+            150.0
+        }
+    }
+
+    /// Runs the controller on that link for `seconds`; returns the rates and how many
+    /// times it backed off hard (a quarter or more), per tick from `from_tick` on.
+    fn simulate(rc: &mut RateController, t: &mut Instant, ticks: usize, capacity: f64) -> (Vec<u32>, usize) {
+        let mut rates = Vec::new();
+        let mut hard = 0;
+        for _ in 0..ticks {
+            let before = rc.kbps();
+            rc.tick(flowing(delivery_ms(before, capacity)), *t);
+            if (rc.kbps() as f64) <= before as f64 * 0.8 {
+                hard += 1;
+            }
+            rates.push(rc.kbps());
+            *t += RATE_TICK;
+        }
+        (rates, hard)
+    }
+
+    #[test]
+    fn rate_settles_below_the_link_instead_of_sawing() {
+        let capacity = 36_000.0;
+        let mut rc = RateController::new(40_000);
+        let mut t = Instant::now();
+        // Finding the link may overshoot once.
+        let (_, hard) = simulate(&mut rc, &mut t, 40, capacity);
+        assert!(hard <= 1, "{hard} hard back-offs while finding the link");
+        // Then two minutes without a single overshoot, close to what the link carries.
+        let (rates, hard) = simulate(&mut rc, &mut t, 240, capacity);
+        assert_eq!(hard, 0, "rates: {rates:?}");
+        let (lo, hi) = (*rates.iter().min().unwrap(), *rates.iter().max().unwrap());
+        assert!(hi as f64 <= capacity, "overshot to {hi}: {rates:?}");
+        assert!(lo as f64 >= capacity * 0.75, "dropped to {lo}: {rates:?}");
+        // The old controller kept climbing into the overflow and dropping by a quarter.
+    }
+
+    #[test]
+    fn creeping_delivery_stops_the_climb_before_congestion() {
+        let mut rc = RateController::new(100_000);
+        let mut t = Instant::now();
+        rc.tick(flowing(6.0), t); // baseline
+        t += RATE_TICK;
+        // Delivery 20 ms over the baseline, twice: no longer climbing, not backing off.
+        rc.tick(flowing(26.0), t);
+        t += RATE_TICK;
+        let held = rc.kbps();
+        assert!(rc.tick(flowing(26.0), t).is_none());
+        t += RATE_TICK;
+        assert!(rc.tick(flowing(26.0), t).is_none());
+        assert_eq!(rc.kbps(), held);
+        t += RATE_TICK;
+        // 30 ms over it for two ticks: step back a little, well short of the hard cut.
+        assert!(rc.tick(flowing(36.0), t).is_none());
+        t += RATE_TICK;
+        assert!(rc.tick(flowing(36.0), t).is_some());
+        assert!(rc.kbps().abs_diff((held as f64 * CREEP_DECREASE) as u32) <= 1);
+    }
+
+    #[test]
+    fn climbs_slowly_near_the_last_overshoot_and_probes_past_it_after_a_calm() {
+        let mut rc = RateController::new(100_000);
+        let mut t = Instant::now();
+        rc.tick(flowing(6.0), t);
+        t += RATE_TICK;
+        while rc.kbps() < 40_000 {
+            rc.tick(flowing(6.0), t);
+            t += RATE_TICK;
+        }
+        rc.tick(flowing(150.0), t); // one late tick could be jitter: still climbing
+        t += RATE_TICK;
+        let overshoot = rc.kbps();
+        rc.tick(flowing(150.0), t);
+        t += RATE_TICK;
+        assert!(rc.kbps().abs_diff((overshoot as f64 * DECREASE) as u32) <= 1);
+        // A calm link: back up to the margin below the overshoot at the normal pace...
+        t += HOLD_AFTER_DECREASE;
+        let mut ticks = 0;
+        while (rc.kbps() as f64) < overshoot as f64 * CEILING_MARGIN {
+            rc.tick(flowing(6.0), t);
+            t += RATE_TICK;
+            ticks += 1;
+        }
+        assert!(ticks <= 6, "{ticks} ticks to the margin");
+        // ... then 1% a tick, never past the overshoot until the link has been calm a while.
+        let start = t;
+        while t.duration_since(start) < CEILING_PROBE_AFTER - RATE_TICK {
+            let before = rc.kbps();
+            rc.tick(flowing(6.0), t);
+            assert!(rc.kbps() as f64 <= before as f64 * NEAR_CEILING_INCREASE + 1.0);
+            assert!(rc.kbps() <= overshoot + 1);
+            t += RATE_TICK;
+        }
+        for _ in 0..4 * CEILING_PROBE_AFTER.as_millis() / RATE_TICK.as_millis() {
+            rc.tick(flowing(6.0), t);
+            t += RATE_TICK;
+        }
+        assert!(rc.kbps() > overshoot, "still at {} after a long calm", rc.kbps());
     }
 
     #[test]

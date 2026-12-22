@@ -169,7 +169,8 @@ final class RemoteHost {
         case .disconnected:
             disconnected()
         case .path, .latency, .recovered, .videoFrame, .displayList, .edgeExit, .fileSendProgress, .fileSendDone,
-             .fileReceiveProgress, .fileReceived, .fileReceiveFailed, .audio, .lockRequested, .wakeAddress, .takenBack:
+             .fileReceiveProgress, .fileReceived, .fileReceiveFailed, .audio, .lockRequested, .wakeAddress, .takenBack,
+             .cursor, .cursorImage:
             break // a remote control never shares its screen, locks or gets controlled
         }
     }

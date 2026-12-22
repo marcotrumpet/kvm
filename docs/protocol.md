@@ -13,7 +13,7 @@ their clipboard; the computer refuses files (stopping the stream with code 1), `
 
 | Channel | Reliability | Carries |
 |---|---|---|
-| QUIC datagrams | unreliable | `Datagram::Motion`, `Datagram::Audio`, `Datagram::Microphone` |
+| QUIC datagrams | unreliable | `Datagram::Motion`, `Datagram::Audio`, `Datagram::Microphone`, `Datagram::Cursor` |
 | first bi-directional stream | reliable, ordered | `Control` frames: u32 LE length + postcard body, max 64 KiB |
 
 ## Motion
@@ -54,8 +54,9 @@ one-way loss stalls both sides.
 
 ## Unidirectional streams
 
-Each starts with a kind byte: `0` video frame, `1` clipboard, `2` file. Priorities: control
-stream 10, clipboard -5, video -10, files -20, so input always goes first.
+Each starts with a kind byte: `0` video frame, `1` clipboard, `2` file, `3` cursor image.
+Receivers skip kinds they don't know. Priorities: control stream 10, cursor images 0,
+clipboard -5, video -10, files -20, so input always goes first.
 
 ### Video
 
@@ -68,13 +69,41 @@ Payload (the apps' format): `codec << 7 | nalLengthSize: u8 | parameterSetCount:
 host uses HEVC only when `VideoParams.codecs` bit 0 says the viewer decodes it. Keyframes
 carry the parameter sets.
 
-The host adapts the bitrate every 500 ms (AIMD): congestion (a refused frame, or mean frame
-delivery time 25 ms above the best seen) cuts it to 70%, then it holds for 2 s; otherwise it
-grows 8% per tick while frames flow, up to the viewer's ceiling, never below 1 Mbit/s.
+The host adapts the bitrate every 500 ms, between 1 Mbit/s and the viewer's ceiling.
+Congestion (3 or more frames refused in a tick, or mean frame delivery time 40 ms above the
+best seen on two ticks in a row) cuts it to 75% and holds it for 2 s. Before that, delivery
+creeping above the best seen (the smaller of the last two ticks' means) stops the climb at 15
+ms over it and steps the rate back to 92% at 25 ms over it. The rate where either happened
+is remembered: climbing (30% a tick until the first congestion, 6% after) goes only up to
+90% of it, then 1% a tick up to it, and past it (8% higher) only after 10 s there without
+creep. So the rate settles just below what the link carries instead of overshooting it
+every few seconds.
 
 A Mac host also keeps within what its video encoder can do (`EncoderLoad.swift`): at most two
 frames inside it, skipping the rest, and if that keeps losing frames, a lower frame rate, then
 a smaller picture. It tries more again after a while.
+
+### Pointer (cursor)
+
+A viewer that draws the host's pointer itself sets bit 1 of `VideoParams.codecs` (bit 0 is
+HEVC). Hosts that predate it ignore the bit and keep the pointer in the picture; hosts that
+know it, when the path carries datagrams, capture without the pointer and send it apart, so
+it moves smoothly whatever the video does:
+
+- `Datagram::Cursor { seq, x, y, visible, shape, applied }`, when it moves and every 250 ms:
+  where it is on the display streamed (`x`, `y` as fractions scaled to 0..=65535), whether
+  it is on that display, which image it shows, and the newest motion `seq` from the viewer
+  the host had applied when it read the position. The viewer drops positions older than one
+  it has, and while controlling adds the motion it sent after `applied`, so the pointer it
+  shows is where the host's will be. In between, it moves its pointer with its own motion as
+  it sends it.
+- a `3` stream with `CursorImage { shape, hot_x, hot_y, width, height, display_width,
+  display_height, png }` (postcard), when the pointer's look changes and when viewing
+  starts: PNG, hotspot in its pixels, its size and the display's in the host's points (which
+  scale it, and the viewer's own motion, onto the picture). `shape` is new for every image.
+
+Both are sent only to viewers that set the bit, so older viewers never see them. At the
+login window a macOS host keeps drawing the pointer into the picture.
 
 ### Clipboard
 

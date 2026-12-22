@@ -41,6 +41,8 @@ pub const KVM_EV_LOCK: u32 = 42;
 pub const KVM_EV_WAKE_ADDRESS: u32 = 43;
 pub const KVM_EV_TAKEN_BACK: u32 = 44;
 pub const KVM_EV_MICROPHONE: u32 = 45;
+pub const KVM_EV_CURSOR: u32 = 46;
+pub const KVM_EV_CURSOR_IMAGE: u32 = 47;
 pub const KVM_EV_FILE_SEND_PROGRESS: u32 = 31;
 pub const KVM_EV_FILE_SEND_DONE: u32 = 32;
 pub const KVM_EV_FILE_RECEIVE_PROGRESS: u32 = 33;
@@ -312,6 +314,7 @@ fn dispatch(event: &Event, callback: KvmEventCallback, ctx: *mut c_void) {
             ((p.text_size as i64 & 3) << 58)
                 | ((p.audio as i64) << 57)
                 | ((p.codecs as i64 & 1) << 56)
+                | (((p.codecs >> 1) as i64 & 1) << 60)
                 | ((p.fit_host as i64) << 48)
                 | ((p.prefer as i64) << 40)
                 | ((p.fps as i64) << 32)
@@ -383,6 +386,21 @@ fn dispatch(event: &Event, callback: KvmEventCallback, ctx: *mut c_void) {
         Event::Microphone(payload) => {
             data = payload;
             (KVM_EV_MICROPHONE, 0, 0, false)
+        }
+        Event::Cursor { x, y, visible, shape, pending_dx, pending_dy } => (
+            KVM_EV_CURSOR,
+            *x as i64 | (*y as i64) << 16 | (*shape as i64) << 32,
+            (*pending_dx as i32 as u32 as i64) | ((*pending_dy as i32 as u32 as i64) << 32),
+            *visible,
+        ),
+        Event::CursorImage(image) => {
+            data = &image.png;
+            (
+                KVM_EV_CURSOR_IMAGE,
+                image.hot_x as i64 | (image.hot_y as i64) << 16 | (image.width as i64) << 32 | (image.height as i64) << 48,
+                image.shape as i64 | (image.display_width as i64) << 32 | (image.display_height as i64) << 48,
+                false,
+            )
         }
     };
     let ev = KvmEvent {
@@ -710,6 +728,49 @@ pub unsafe extern "C" fn kvm_audio_send(node: *const KvmNode, data: *const u8, l
     }
     let payload = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
     with_link(node, |l| l.send_audio(payload))
+}
+
+/// While the peer views our screen: whether it draws our pointer itself and positions can
+/// reach it (capture without the pointer then); false: keep the pointer in the picture.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kvm_cursor_supported(node: *const KvmNode) -> bool {
+    let mut supported = false;
+    with_link(node, |l| supported = l.cursor_supported());
+    supported
+}
+
+/// Where our pointer is on the display shared (fractions scaled to 0..=65535), and which
+/// image it shows (`shape`, as sent with kvm_send_cursor_image). False if it couldn't go.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kvm_send_cursor(node: *const KvmNode, x: u16, y: u16, visible: bool, shape: u32) -> bool {
+    let mut sent = false;
+    with_link(node, |l| sent = l.send_cursor(x, y, visible, shape));
+    sent
+}
+
+/// What our pointer looks like: PNG (copied), hotspot in its pixels, its size and the
+/// shared display's size in points.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kvm_send_cursor_image(
+    node: *const KvmNode,
+    shape: u32,
+    hot_x: u16,
+    hot_y: u16,
+    width: u16,
+    height: u16,
+    display_width: u16,
+    display_height: u16,
+    png: *const u8,
+    len: usize,
+) {
+    if png.is_null() || len == 0 || len > kvm_core::protocol::MAX_CURSOR_IMAGE_BYTES {
+        return;
+    }
+    let png = unsafe { std::slice::from_raw_parts(png, len) }.to_vec();
+    let image = kvm_core::protocol::CursorImage { shape, hot_x, hot_y, width, height, display_width, display_height, png };
+    let node_ref = unsafe { &*node };
+    let _guard = node_ref.rt.enter();
+    with_link(node, |l| l.send_cursor_image(image));
 }
 
 /// While controlling the peer: one encoded packet of our microphone. Copies `data`.
