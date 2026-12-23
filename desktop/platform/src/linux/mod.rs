@@ -160,6 +160,11 @@ pub mod ui {
             "kvm".into()
         }
 
+        fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
+            tracing::warn!("no tray icon until a StatusNotifierItem host runs: {reason:?}");
+            true
+        }
+
         fn title(&self) -> String {
             "KVM".into()
         }
@@ -235,7 +240,9 @@ pub mod ui {
         let _ = x.conn.randr_select_input(x.root, randr::NotifyMask::SCREEN_CHANGE | randr::NotifyMask::CRTC_CHANGE);
         let _ = x.conn.flush();
         let tray = Tray { delegate: delegate.clone(), menu: vec![], tooltip: "KVM".into() };
-        match tray.spawn() {
+        // Started at sign-in, this may be here before the desktop's panel: the icon then
+        // appears with it.
+        match tray.assume_sni_available(true).spawn() {
             Ok(handle) => {
                 let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce(&mut Tray) + Send>>();
                 let updater = handle.clone();
@@ -247,7 +254,7 @@ pub mod ui {
                 *UPDATES.lock().unwrap() = Some(tx);
                 *TRAY.lock().unwrap() = Some(handle);
             }
-            Err(err) => tracing::warn!("no tray (is a StatusNotifierItem host running?): {err}"),
+            Err(err) => tracing::warn!("no tray: {err}"),
         }
         let to = delegate.clone();
         presence::watch_lock(Arc::new(move || to.screen_locked()));

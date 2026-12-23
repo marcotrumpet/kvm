@@ -110,29 +110,29 @@ locks the pointer to the app, otherwise the iPad pointer points at the picture).
 
 ## Windows and Linux
 
-> **Untested on real machines.** The author has no Windows PC or Linux desktop, so these
-> apps have never been run by a person. They build, and their tests pass, on GitHub's
-> Windows and Ubuntu machines (CI), the OS layer type-checks against the real Windows and X11
-> APIs, and the screen streams were checked to decode both ways (Windows and Linux to the
-> Mac viewer, the Mac's VideoToolbox stream through Linux's decoder), but pairing, input,
-> the clipboard, files and screen sharing have not been tried on a PC. Expect rough edges;
-> reports and logs (tray menu > Show Log) are welcome.
+> **Untested on real machines.** The Windows app has never been run by a person: it builds,
+> and its tests pass, on GitHub's machines (CI). The Linux app is also run for real, but only
+> in a test desktop (`desktop/linux/test/run.sh`: Xorg on a dummy graphics card, in Docker),
+> where typing, clicking, edges, the clipboard, sound, the screen and its layout are read
+> back. Not covered there, so unknown until tried on a PC: encoding on a graphics card, real
+> monitors' scaling and extra screens, each desktop's own locking and shortcuts, turning the
+> display on, Wake-on-LAN. Reports and logs (tray menu > Show Log) are welcome.
 
 A tray app that pairs with a Mac as its other computer: share mouse and keyboard both ways
 (Ctrl+Alt+K switches, like the Mac's shortcut), and the clipboard: text, and files copied in
 Finder or Explorer (sent ahead up to 500 MB, then pasted like local ones). The Mac's Command
 keys act as Ctrl on Windows (and Ctrl as Command the other way), so shortcuts stay under
 the same fingers; the tray menu turns that off. The iPhone and iPad app can control it too
-(mouse, keyboard, typed text on Windows): Allow Pairing in the tray menu, then in the app tap
+(mouse, keyboard, typed text): Allow Pairing in the tray menu, then in the app tap
 + > Enter Computer ID with the ID from Pair Over the Internet > Copy This Computer's ID;
 paired ones are listed (and removed) under iPhone and iPad. Files: Send Files in the tray
 menu (or from the Mac's menu bar icon to this computer); they arrive in Downloads. Locking
-either computer locks both (Windows; the tray menu turns it off). The Mac's screen viewer and
+either computer locks both (the tray menu turns it off). The Mac's screen viewer and
 the iPhone/iPad app can show the Windows screen (DXGI capture, Media Foundation H.264 on the
 GPU's encoder when there is one, else in software; `KVM_SOFTWARE_ENCODER=1` forces software; every
 display; Stop Sharing This Screen in the tray), and Windows can show the Mac's screen (View
 … Screen in the tray; click the picture to control the Mac there, unless View Only is on). The
-Linux screen can be shared too (X11 capture, encoded with OpenH264), and Linux can show the
+Linux screen can be shared too (see below), and Linux can show the
 Mac's screen the same way when FFmpeg is installed (see below). Send Microphone While
 Controlling (tray menu) makes this computer's microphone the Mac's "KVM Microphone" while
 you control the Mac (Opus; needs the Mac app's microphone driver, Settings > Microphone,
@@ -161,8 +161,30 @@ libei and portals). Unpack `KVM-linux-x86_64.tar.gz` and run `./install.sh` (ins
 StatusNotifierItem host (KDE, Xfce, GNOME with the AppIndicator extension); dialogs use
 zenity or kdialog. It checks daily for a new release and offers the download page.
 
-Linux has no system H.264 encoder, so screen sharing uses Cisco's OpenH264, compiled from
-source into the app (the `h264` feature). H.264 is covered by patents, and Cisco pays the
+Controlled from a Mac, iPhone or iPad, Linux does what a Mac does:
+
+- **Input**: text typed as-is whatever the keyboard layout (accents, emoji), clicks on any
+  monitor, moving across the side of the screen, pinch to zoom (as Ctrl+wheel; rotating has
+  no equivalent), Ctrl+←/→ and three-finger swipes switch workspaces, Mission Control,
+  Launchpad and Spotlight open the desktop's own overview, apps or search.
+- **Screen**: with sound, the pointer drawn by the Mac's viewer, and "Fit" and text size
+  settings, which change the monitor's layout while viewed and put it back afterwards (also
+  after a crash, at the next start). An extra screen needs a spare video output that the
+  graphics driver lets be switched on; many don't, and the main monitor is fitted instead.
+- **Clipboard**: text, formatted text, pictures and files (files only between computers).
+  Passwords copied from KeePassXC and others that mark them stay on the computer.
+- **In use**: a panel at the top right says who is controlling or viewing, with Take Back.
+- **Waking**: the display turns on when controlled or viewed. For waking the whole computer,
+  turn on Wake-on-LAN in its BIOS and on its network card (`sudo ethtool -s <card> wol g`);
+  it needs a cable, as a rule.
+
+The picture is encoded on the graphics card through the system's FFmpeg (NVENC on NVIDIA,
+VA-API on Intel and AMD), else on the processor with FFmpeg's x264, else with Cisco's
+OpenH264, several times slower. The log says which; `KVM_ENCODER=nvenc`, `vaapi`, `x264` or
+`openh264` picks one. So install FFmpeg (`sudo apt install ffmpeg`), and for VA-API your
+card's driver.
+
+OpenH264 is compiled from source into the app (the `h264` feature). H.264 is covered by patents, and Cisco pays the
 royalties only for its own prebuilt OpenH264 binaries, not for builds from source: keep that
 in mind before distributing it. Loading Cisco's binary at runtime instead is a possible
 change.
@@ -172,7 +194,10 @@ loaded at runtime; e.g. `sudo apt install libavcodec60` or your distro's ffmpeg 
 without it the View item isn't in the tray menu. Not OpenH264: its decoder silently shows
 wrong pictures for the Mac's stream, whose low-latency mode uses long-term reference frames.
 
-Locally: `cargo run -p kvm-desktop`.
+Locally: `cargo run -p kvm-desktop`. `desktop/linux/package.sh` builds the x86_64 Linux package
+into `dist/` from any machine with Docker, and `desktop/linux/test/run.sh` runs the tests that
+need a desktop (`desktop/linux/test/run.sh desktop/linux/test/e2e.sh`: the app itself, driven
+by `kvm-cli`).
 
 ## Testing without the app
 

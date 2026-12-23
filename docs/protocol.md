@@ -37,7 +37,7 @@ counterclockwise x 100; phases 1 began, 2 changed, 4 ended; replayed as real tra
 gesture events).
 
 `Lock` (the sender's screen locked; the receiver locks too if its user wants that) ·
-`WakeAddress(mac)` (6 bytes, for Wake-on-LAN later) · `TakeBack` (from the controlled
+`WakeAddress(mac)` (6 bytes, for Wake-on-LAN) · `TakeBack` (from the controlled
 side: its user took the machine back; the receiver stops controlling and viewing it, and
 the sender has already released its input and stopped sharing).
 
@@ -142,7 +142,8 @@ datagrams there is no sound.
 The other way, the controller may send its microphone while it controls the receiver
 (after `Enter`, before `Leave`): `Datagram::Microphone`, same payloads as `Audio` (mono
 input on both channels). Senders without an AAC-ELD encoder (the Windows and Linux apps)
-use kind 2 instead: one Opus packet, 48 kHz stereo, 10 ms (480 frames), no cookie. Receivers
+use kind 2 instead: one Opus packet, 48 kHz stereo, 10 ms (480 frames), no cookie. The Linux
+app sends its sound (`Audio`) the same way. Receivers
 skip kinds they don't know. The core sends it only while controlling and passes it on only
 while controlled. A macOS receiver plays it into the hidden output device of its "KVM
 Microphone" driver, which loops it into the "KVM Microphone" input that call apps use.
@@ -153,7 +154,9 @@ Each side sends `Control::DisplayList` on connecting, again when its displays ch
 when it starts being viewed: JSON `[{"id": u32, "name": str, "width": px, "height": px,
 "main": bool, "frame": [x, y, width, height]}, ...]` ordered left to right. `frame` is where
 the display is on the sender's desktop, in points with a top-left origin (macOS global
-coordinates); senders that don't know leave it out (Windows and Linux so far). `VideoParams.display` and `PointerAbs.display` pick one by id; 0
+coordinates; X11 root window pixels on Linux). It also says that the sender follows `Confine`
+and reports `EdgeExit`, so the pointer can move across to it; the Windows app doesn't and
+leaves it out. `VideoParams.display` and `PointerAbs.display` pick one by id; 0
 means the main display.
 
 With `VideoParams.fit_host` (main display only), the host re-lays out its desktop to the
@@ -173,7 +176,14 @@ still there by its id.
 smaller while viewed, so it is easier to tap or fits more: 0 default, 1 smaller (80%), 2
 larger (125%), 3 largest (150%). The host keeps the display's pixel count but changes its
 size in points, through the same virtual display; with `fit_host` 0 it is sized like the
-host's main display. Windows and Linux hosts ignore it.
+host's main display.
+
+Linux hosts (X11) do both through RandR, on the main monitor itself. Desktops there draw one
+pixel per point, so `fit_host` 1 takes only the shape from `max_*`, with no more pixels than
+the monitor's own. The monitor scales the result (a CRTC transform), or switches to a mode of
+that size where the driver has no transforms. `fit_host` 3 needs a video output with nothing
+plugged into it that the driver lets be switched on; without one it falls back to fitting the
+main monitor. Everything is put back as before afterwards. Windows hosts ignore both.
 
 ### Viewer control and moving across
 
