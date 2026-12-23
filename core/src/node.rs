@@ -565,7 +565,8 @@ impl Link {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.current.lock().unwrap().is_some()
+        // The accepting side keeps a session that ended until the next one replaces it.
+        self.current.lock().unwrap().as_ref().is_some_and(Session::is_open)
     }
 
     pub fn is_controlling(&self) -> bool {

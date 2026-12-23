@@ -584,6 +584,11 @@ impl Session {
         send_ping(&self.shared);
     }
 
+    /// Whether its connection hasn't ended.
+    pub fn is_open(&self) -> bool {
+        self.shared.conn.close_reason().is_none()
+    }
+
     /// Closes the connection and waits until its final events (releases,
     /// [`Event::Disconnected`]) have been emitted.
     pub async fn shutdown(&self, reason: &str) {

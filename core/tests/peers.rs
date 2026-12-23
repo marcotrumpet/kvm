@@ -70,3 +70,18 @@ async fn one_computer_links_to_two() {
     assert_eq!(next(&mut b_events, |e| matches!(e, Event::Text(_))).await, Event::Text("still b".into()));
     assert!(a_to_b.is_connected());
 }
+
+/// The side that accepted the connection knows too (which one that is depends on the ids).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn neither_side_stays_connected_to_one_that_left() {
+    let (one, two) = (node("leaves").await, node("stays").await);
+    let (dials, accepts) = if one.id().as_bytes() < two.id().as_bytes() { (one, two) } else { (two, one) };
+    let (leaving, _events) = dials.link(accepts.id());
+    let (staying, mut events) = accepts.link(dials.id());
+    next(&mut events, |e| matches!(e, Event::Connected { .. })).await;
+    assert!(staying.is_connected());
+    drop(leaving);
+    next(&mut events, |e| matches!(e, Event::Disconnected { .. })).await;
+    assert!(!staying.is_connected());
+}
