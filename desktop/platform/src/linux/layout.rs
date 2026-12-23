@@ -11,12 +11,13 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::{self, ConnectionExt as _, ModeFlag, ModeInfo, Rotation, SetConfig};
 use x11rb::protocol::render::Transform;
-use x11rb::protocol::xproto::ConnectionExt as _;
+use x11rb::protocol::xproto::{AtomEnum, ConfigureWindowAux, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
 
 use super::monitors;
@@ -235,6 +236,7 @@ fn screen_size(conn: &RustConnection, screen: usize, saved: &Saved, width: u16, 
 fn apply(conn: &RustConnection, screen: usize, want: Want) -> Result<Saved> {
     let mut saved = save(conn, screen)?;
     std::fs::write(file(), saved.text()).context("noting how the displays were")?;
+    let docks = HiddenDocks::find(conn, screen);
     conn.grab_server()?;
     let result = match want {
         Want::Fit(w, h) => fit(conn, screen, &mut saved, w, h),
@@ -246,6 +248,7 @@ fn apply(conn: &RustConnection, screen: usize, want: Want) -> Result<Saved> {
         put_back(conn, screen, &saved);
         return Err(err);
     }
+    docks.keep_hidden(conn, screen);
     Ok(saved)
 }
 
@@ -435,6 +438,7 @@ fn drop_mode(conn: &RustConnection, saved: &mut Saved) {
 }
 
 fn put_back(conn: &RustConnection, screen: usize, saved: &Saved) {
+    let docks = HiddenDocks::find(conn, screen);
     let result = (|| -> Result<()> {
         monitors::EXTENDED.store(0, Ordering::Release);
         let root = conn.setup().roots[screen].root;
@@ -477,6 +481,118 @@ fn put_back(conn: &RustConnection, screen: usize, saved: &Saved) {
         Err(err) => tracing::warn!("putting the displays back: {err:#}"),
     }
     let _ = std::fs::remove_file(file());
+    docks.keep_hidden(conn, screen);
+}
+
+/// Panels that hide by themselves. Xfce leaves the hidden panel just past the desktop's edge
+/// and a thin strip on the edge, which brings it back, and moves neither when the desktop
+/// changes size: a taller one had the panel in the middle, over the windows, and the strip
+/// where nothing should happen.
+struct HiddenDocks {
+    desktop: (i32, i32),
+    docks: Vec<Dock>,
+}
+
+struct Dock {
+    window: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+/// No panel is this thin, only such strips.
+const STRIP: i32 = 8;
+
+impl HiddenDocks {
+    fn find(conn: &RustConnection, screen: usize) -> HiddenDocks {
+        Self::try_find(conn, screen).unwrap_or(HiddenDocks { desktop: (0, 0), docks: Vec::new() })
+    }
+
+    fn try_find(conn: &RustConnection, screen: usize) -> Result<HiddenDocks> {
+        let root = conn.setup().roots[screen].root;
+        let atom = |name: &str| -> Result<u32> { Ok(conn.intern_atom(false, name.as_bytes())?.reply()?.atom) };
+        let (list, kind, dock) = (atom("_NET_CLIENT_LIST")?, atom("_NET_WM_WINDOW_TYPE")?, atom("_NET_WM_WINDOW_TYPE_DOCK")?);
+        let desktop = desktop_size(conn, screen).context("no desktop size")?;
+        let windows = conn.get_property(false, root, list, AtomEnum::WINDOW, 0, 4096)?.reply()?;
+        let mut docks = Vec::new();
+        for window in windows.value32().into_iter().flatten() {
+            // Any of them may be closing.
+            let Ok(kinds) = conn.get_property(false, window, kind, AtomEnum::ATOM, 0, 16)?.reply() else { continue };
+            if !kinds.value32().into_iter().flatten().any(|k| k == dock) {
+                continue;
+            }
+            let Ok(at) = conn.translate_coordinates(window, root, 0, 0)?.reply() else { continue };
+            let Ok(g) = conn.get_geometry(window)?.reply() else { continue };
+            docks.push(Dock { window, x: at.dst_x as i32, y: at.dst_y as i32, width: g.width as i32, height: g.height as i32 });
+        }
+        Ok(HiddenDocks { desktop, docks })
+    }
+
+    /// Puts them where they belong on the desktop as it is now. Now, and again once the window
+    /// manager and the panel have seen the change: they may undo it.
+    fn keep_hidden(self, conn: &RustConnection, screen: usize) {
+        let Some(new) = desktop_size(conn, screen) else { return };
+        if new == self.desktop || self.docks.is_empty() {
+            return;
+        }
+        for d in &self.docks {
+            d.place(conn, self.desktop, new);
+        }
+        std::thread::spawn(move || {
+            let Ok((conn, screen)) = RustConnection::connect(None) else { return };
+            let root = conn.setup().roots[screen].root;
+            for wait in [300, 700] {
+                std::thread::sleep(Duration::from_millis(wait));
+                if desktop_size(&conn, screen) != Some(new) {
+                    return; // changed again: that change sees to them
+                }
+                for d in &self.docks {
+                    let at = conn.translate_coordinates(d.window, root, 0, 0).ok().and_then(|c| c.reply().ok());
+                    if at.is_some_and(|at| (at.dst_x as i32, at.dst_y as i32) == (d.x, d.y)) {
+                        d.place(&conn, self.desktop, new);
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn desktop_size(conn: &RustConnection, screen: usize) -> Option<(i32, i32)> {
+    let g = conn.get_geometry(conn.setup().roots[screen].root).ok()?.reply().ok()?;
+    Some((g.width as i32, g.height as i32))
+}
+
+impl Dock {
+    fn place(&self, conn: &RustConnection, old: (i32, i32), new: (i32, i32)) {
+        if let Some((x, y)) = self.moved(old, new) {
+            let _ = conn.configure_window(self.window, &ConfigureWindowAux::new().x(x).y(y));
+            let _ = conn.flush();
+        }
+    }
+
+    /// Where to, when the desktop goes from one size to another.
+    fn moved(&self, old: (i32, i32), new: (i32, i32)) -> Option<(i32, i32)> {
+        let (x, y) = (self.x, self.y);
+        let to = if self.width.min(self.height) <= STRIP {
+            // Along its edge it keeps its place: the middle, the far end or the near one.
+            let along = |at: i32, len: i32, old: i32, new: i32| {
+                if (2 * at + len - old).abs() <= 2 {
+                    (new - len) / 2
+                } else if at + len >= old {
+                    new - len
+                } else {
+                    at
+                }
+            };
+            (along(x, self.width, old.0, new.0), along(y, self.height, old.1, new.1))
+        } else {
+            // Out of sight stays out of sight.
+            let past = |at: i32, old: i32, new: i32| if at >= old && at < new { at - old + new } else { at };
+            (past(x, old.0, new.0), past(y, old.1, new.1))
+        };
+        (to != (x, y)).then_some(to)
+    }
 }
 
 impl Saved {
@@ -543,6 +659,23 @@ mod tests {
                 assert_eq!(shown, want as i64, "{want} on {mode}");
             }
         }
+    }
+
+    #[test]
+    fn hidden_docks_stay_at_their_edge() {
+        let dock = |x, y, width, height| Dock { window: 1, x, y, width, height };
+        let (small, tall) = ((1536, 864), (1720, 1200));
+        // Hidden below: only moved where it would show.
+        assert_eq!(dock(615, 989, 306, 49).moved(small, tall), Some((615, 1325)));
+        assert_eq!(dock(615, 1325, 306, 49).moved(tall, small), None);
+        assert_eq!(dock(615, 1325, 306, 49).moved(small, tall), None);
+        // On screen: the panel's own business.
+        assert_eq!(dock(615, 815, 306, 49).moved(small, tall), None);
+        // The strip that brings it back, there and back.
+        assert_eq!(dock(615, 861, 306, 3).moved(small, tall), Some((707, 1197)));
+        assert_eq!(dock(707, 1197, 306, 3).moved(tall, small), Some((615, 861)));
+        assert_eq!(dock(1533, 300, 3, 264).moved(small, tall), Some((1717, 468)));
+        assert_eq!(dock(0, 0, 306, 3).moved(small, tall), None);
     }
 
     #[test]
