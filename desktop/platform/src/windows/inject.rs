@@ -99,7 +99,14 @@ impl Injector {
         }
     }
 
-    pub fn motion(&self, dx: i64, dy: i64) {
+    /// Reporting pushes past an edge isn't done here yet (the display list says so by
+    /// leaving out where the displays are).
+    pub fn confine(&self, _display: u32, _edges: u8) {}
+    pub fn displays_changed(&self) {}
+    pub fn gesture(&self, _kind: u8, _phase: u8, _value: i32) {}
+    pub fn space_shortcut(&self, _hid: u16) {}
+
+    pub fn motion(&self, dx: i64, dy: i64) -> Option<crate::pointer::EdgeExit> {
         let d = desktop();
         let (x, y) = {
             let mut s = self.state.lock().unwrap();
@@ -108,6 +115,7 @@ impl Injector {
             (s.x, s.y)
         };
         self.move_to(&d, x, y);
+        None
     }
 
     fn move_to(&self, d: &Desktop, x: f64, y: f64) {

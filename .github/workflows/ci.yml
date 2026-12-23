@@ -26,3 +26,10 @@ jobs:
         env:
           KVM_REQUIRE_FFMPEG: "1"
       - run: cargo build -p kvm-desktop
+
+  # Input, screen and layout on a real X server (the tests that need one).
+  linux-desktop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: desktop/linux/test/run.sh cargo test -p kvm-platform --test x11

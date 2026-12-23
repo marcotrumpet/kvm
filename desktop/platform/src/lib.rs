@@ -86,8 +86,11 @@ pub trait Delegate: Send + Sync + 'static {
     fn menu(&self, id: &str);
     /// The user locked this computer's screen.
     fn screen_locked(&self) {}
+    /// Monitors were added, removed, moved or resized (may come several times for one change).
+    fn displays_changed(&self) {}
 }
 
+pub mod pointer;
 pub mod video;
 
 #[cfg(any(target_os = "linux", test))]

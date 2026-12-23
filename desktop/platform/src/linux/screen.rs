@@ -9,11 +9,11 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
-use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xfixes::ConnectionExt as _;
 use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
 use x11rb::rust_connection::RustConnection;
 
+use super::monitors;
 use crate::h264::SoftwareEncoder;
 use crate::video::{Display, H264Packager, ScreenParams, bgra_to_nv12, fit};
 
@@ -21,53 +21,10 @@ pub fn supported() -> bool {
     true
 }
 
-/// The monitors (RandR), or the whole screen as one; ids from 1.
+/// The monitors.
 pub fn displays() -> Vec<Display> {
     let Ok((conn, screen)) = RustConnection::connect(None) else { return Vec::new() };
-    monitors(&conn, screen)
-}
-
-fn monitors(conn: &RustConnection, screen: usize) -> Vec<Display> {
-    let root = &conn.setup().roots[screen];
-    let listed = conn
-        .randr_get_monitors(root.root, true)
-        .ok()
-        .and_then(|c| c.reply().ok())
-        .map(|r| r.monitors)
-        .unwrap_or_default();
-    if listed.is_empty() {
-        return vec![Display {
-            id: 1,
-            name: "Screen".into(),
-            left: 0,
-            top: 0,
-            width: root.width_in_pixels as u32,
-            height: root.height_in_pixels as u32,
-            main: true,
-        }];
-    }
-    let any_primary = listed.iter().any(|m| m.primary);
-    listed
-        .iter()
-        .enumerate()
-        .map(|(i, m)| {
-            let name = conn
-                .get_atom_name(m.name)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .map(|r| String::from_utf8_lossy(&r.name).into_owned())
-                .unwrap_or_else(|| format!("Monitor {}", i + 1));
-            Display {
-                id: i as u32 + 1,
-                name,
-                left: m.x as i32,
-                top: m.y as i32,
-                width: m.width as u32,
-                height: m.height as u32,
-                main: if any_primary { m.primary } else { i == 0 },
-            }
-        })
-        .collect()
+    monitors::list(&conn, screen)
 }
 
 pub fn display(id: u32) -> Option<Display> {
@@ -142,7 +99,7 @@ fn share(shared: &Shared, sink: &mut FrameSink) -> anyhow::Result<()> {
     let params = *shared.params.lock().unwrap();
     let (conn, screen) = RustConnection::connect(None)?;
     let root = conn.setup().roots[screen].root;
-    let shown = monitors(&conn, screen)
+    let shown = monitors::list(&conn, screen)
         .into_iter()
         .find(|d| if params.display == 0 { d.main } else { d.id == params.display })
         .ok_or_else(|| anyhow::anyhow!("no such display"))?;

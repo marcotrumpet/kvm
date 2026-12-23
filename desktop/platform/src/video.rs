@@ -27,15 +27,21 @@ pub struct Display {
     pub main: bool,
 }
 
-/// The display list's JSON, left to right: `[{"id", "name", "width", "height", "main"}]`.
-pub fn display_list_json(displays: &[Display]) -> Vec<u8> {
+/// The display list's JSON, left to right: `[{"id", "name", "width", "height", "main"}]`, and
+/// with `frames` where each is on the desktop (`"frame": [x, y, width, height]`). That tells
+/// a peer the pointer can move across to it, so only where `Confine` is followed.
+pub fn display_list_json(displays: &[Display], frames: bool) -> Vec<u8> {
     let mut sorted: Vec<&Display> = displays.iter().collect();
     sorted.sort_by_key(|d| (d.left, d.top));
     let items: Vec<String> = sorted
         .iter()
         .map(|d| {
+            let frame = match frames {
+                true => format!(r#","frame":[{},{},{},{}]"#, d.left, d.top, d.width, d.height),
+                false => String::new(),
+            };
             format!(
-                r#"{{"id":{},"name":"{}","width":{},"height":{},"main":{}}}"#,
+                r#"{{"id":{},"name":"{}","width":{},"height":{},"main":{}{frame}}}"#,
                 d.id,
                 d.name.replace('\\', "\\\\").replace('"', "\\\""),
                 d.width,
@@ -580,10 +586,12 @@ mod tests {
     #[test]
     fn display_list_is_sorted_json() {
         let d = |id, left, main| Display { id, name: format!("D{id}"), left, top: 0, width: 10, height: 5, main };
-        let json = String::from_utf8(display_list_json(&[d(2, 1920, false), d(1, 0, true)])).unwrap();
+        let json = String::from_utf8(display_list_json(&[d(2, 1920, false), d(1, 0, true)], false)).unwrap();
         assert_eq!(
             json,
             r#"[{"id":1,"name":"D1","width":10,"height":5,"main":true},{"id":2,"name":"D2","width":10,"height":5,"main":false}]"#
         );
+        let json = String::from_utf8(display_list_json(&[d(1, -10, true)], true)).unwrap();
+        assert_eq!(json, r#"[{"id":1,"name":"D1","width":10,"height":5,"main":true,"frame":[-10,0,10,5]}]"#);
     }
 }

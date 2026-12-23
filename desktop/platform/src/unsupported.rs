@@ -9,7 +9,13 @@ pub struct Injector;
 impl Injector {
     pub fn begin(&self) {}
     pub fn end(&self) {}
-    pub fn motion(&self, _dx: i64, _dy: i64) {}
+    pub fn motion(&self, _dx: i64, _dy: i64) -> Option<crate::pointer::EdgeExit> {
+        None
+    }
+    pub fn confine(&self, _display: u32, _edges: u8) {}
+    pub fn displays_changed(&self) {}
+    pub fn gesture(&self, _kind: u8, _phase: u8, _value: i32) {}
+    pub fn space_shortcut(&self, _hid: u16) {}
     pub fn warp(&self, _fx: u16, _fy: u16, _display: u32) {}
     pub fn button(&self, _button: u8, _down: bool) {}
     pub fn wheel(&self, _dx: i16, _dy: i16) {}

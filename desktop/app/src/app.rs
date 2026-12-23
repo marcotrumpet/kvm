@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -54,6 +55,18 @@ pub struct App {
     /// Clipboard text received from the peer, to set on the clipboard thread.
     clipboard_in: std::sync::mpsc::Sender<ClipboardIn>,
     clipboard_rx: Mutex<Option<std::sync::mpsc::Receiver<ClipboardIn>>>,
+    mac_keys: Mutex<MacKeys>,
+    /// Counts display changes, to tell the peers once they settle.
+    display_changes: AtomicU32,
+}
+
+/// What the peer holds, for [`App::replay_key`].
+#[derive(Default)]
+struct MacKeys {
+    /// Bit n is usage 0xE0 + n.
+    modifiers: u8,
+    /// The arrow taken as a shortcut, whose release isn't passed on.
+    arrow: Option<u16>,
 }
 
 /// For the clipboard thread.
@@ -115,6 +128,8 @@ impl App {
             injector: Injector::default(),
             clipboard_in,
             clipboard_rx: Mutex::new(Some(clipboard_rx)),
+            mac_keys: Mutex::default(),
+            display_changes: AtomicU32::new(0),
         })
     }
 
@@ -207,6 +222,7 @@ impl App {
         match event {
             Event::Connected { peer, name } => {
                 info!("remote control {name} connected");
+                self.send_displays(self.remotes.lock().unwrap().clone());
                 let mut config = self.config.lock().unwrap();
                 let id = peer.to_string();
                 if config.remotes.get(&id).is_some_and(|n| *n != name) && !name.is_empty() {
@@ -219,6 +235,7 @@ impl App {
                 info!("{name} took control");
                 self.return_to_local(true);
                 self.state.lock().unwrap().remote_controlling = Some(name);
+                *self.mac_keys.lock().unwrap() = MacKeys::default();
                 self.injector.begin();
                 self.refresh();
             }
@@ -227,10 +244,18 @@ impl App {
                 self.release_remote();
                 self.stop_screen(true);
             }
-            Event::Move { dx, dy } if controlling() => self.injector.motion(dx, dy),
+            Event::Move { dx, dy } if controlling() => {
+                if let Some(exit) = self.injector.motion(dx, dy)
+                    && let Some(link) = self.remotes.lock().unwrap().as_ref()
+                {
+                    link.edge_exit(exit.edge, exit.along, exit.display);
+                }
+            }
+            Event::Confine { display, edges } if controlling() => self.injector.confine(display, edges),
+            Event::Gesture { kind, phase, value } if controlling() => self.injector.gesture(kind, phase, value),
             Event::Scroll { dx, dy } if controlling() => self.injector.scroll(dx, dy),
             Event::Wheel { dx, dy } if controlling() => self.injector.wheel(dx, dy),
-            Event::Key { code, down } if controlling() => self.injector.key(self.swapped(code), down),
+            Event::Key { code, down } if controlling() => self.replay_key(code, down),
             Event::Button { button, down } if controlling() => self.injector.button(button, down),
             Event::Consumer { usage, down } if controlling() => self.injector.consumer(usage, down),
             Event::Text(text) if controlling() => self.injector.text(&text),
@@ -276,10 +301,7 @@ impl App {
                     bitrate_kbps: p.bitrate_kbps,
                     display: p.display,
                 };
-                {
-                    let _rt = self.rt.enter();
-                    link.send_display_list(display_list_json(&screen::displays()));
-                }
+                self.send_displays(Some(link.clone()));
                 let mut current = self.screen.lock().unwrap();
                 match current.as_ref() {
                     Some((host, owner)) if *owner == remote => host.update(params),
@@ -463,6 +485,44 @@ impl App {
         }
     }
 
+    /// A key from the peer. Ctrl with an arrow is the Mac's shortcut for its overview and
+    /// for moving between Spaces: done here as this desktop does it, where that's possible.
+    fn replay_key(&self, code: u16, down: bool) {
+        if !cfg!(target_os = "linux") || !self.config.lock().unwrap().swap_ctrl_cmd {
+            return self.injector.key(self.swapped(code), down);
+        }
+        let mut mac = self.mac_keys.lock().unwrap();
+        if (0xE0..=0xE7).contains(&code) {
+            let bit = 1u8 << (code - 0xE0);
+            if down { mac.modifiers |= bit } else { mac.modifiers &= !bit }
+        }
+        const CTRL: u8 = 1 << 0 | 1 << 4;
+        let only_ctrl = mac.modifiers & CTRL != 0 && mac.modifiers & !CTRL == 0;
+        if (0x4F..=0x52).contains(&code) {
+            if down && only_ctrl {
+                mac.arrow = Some(code);
+                drop(mac);
+                return self.injector.space_shortcut(code);
+            }
+            if !down && mac.arrow == Some(code) {
+                mac.arrow = None;
+                return;
+            }
+        }
+        drop(mac);
+        self.injector.key(self.swapped(code), down);
+    }
+
+    /// Where this computer's displays are, for the peer and the remote controls.
+    fn send_displays(&self, link: Option<Arc<Link>>) {
+        let Some(link) = link.filter(|l| l.is_connected()) else { return };
+        let list = screen::displays();
+        if !list.is_empty() {
+            let _rt = self.rt.enter();
+            link.send_display_list(display_list_json(&list, cfg!(target_os = "linux")));
+        }
+    }
+
     /// The Mac's Command keys act as Ctrl here and the other way round, if wanted.
     fn swapped(&self, hid: u16) -> u16 {
         if !self.config.lock().unwrap().swap_ctrl_cmd {
@@ -487,6 +547,7 @@ impl App {
         match event {
             Event::Connected { name, .. } => {
                 info!("connected to {name}");
+                self.send_displays(self.link());
                 {
                     let mut s = self.state.lock().unwrap();
                     s.connected = true;
@@ -536,6 +597,7 @@ impl App {
                 info!("the peer took control");
                 self.return_to_local(true);
                 self.state.lock().unwrap().mode = Mode::Controlled;
+                *self.mac_keys.lock().unwrap() = MacKeys::default();
                 self.injector.begin();
                 self.refresh();
             }
@@ -547,10 +609,18 @@ impl App {
                 info!("the peer took their computer back");
                 self.return_to_local(false);
             }
-            Event::Move { dx, dy } if controlled() => self.injector.motion(dx, dy),
+            Event::Move { dx, dy } if controlled() => {
+                if let Some(exit) = self.injector.motion(dx, dy)
+                    && let Some(link) = self.link()
+                {
+                    link.edge_exit(exit.edge, exit.along, exit.display);
+                }
+            }
+            Event::Confine { display, edges } if controlled() => self.injector.confine(display, edges),
+            Event::Gesture { kind, phase, value } if controlled() => self.injector.gesture(kind, phase, value),
             Event::Scroll { dx, dy } if controlled() => self.injector.scroll(dx, dy),
             Event::Wheel { dx, dy } if controlled() => self.injector.wheel(dx, dy),
-            Event::Key { code, down } if controlled() => self.injector.key(self.swapped(code), down),
+            Event::Key { code, down } if controlled() => self.replay_key(code, down),
             Event::Button { button, down } if controlled() => self.injector.button(button, down),
             Event::Consumer { usage, down } if controlled() => self.injector.consumer(usage, down),
             Event::Text(text) if controlled() => self.injector.text(&text),
@@ -1010,6 +1080,22 @@ impl Delegate for App {
 
     fn hotkey(&self) {
         self.toggle();
+    }
+
+    fn displays_changed(&self) {
+        // One change makes several events: act once it settles.
+        let change = self.display_changes.fetch_add(1, Ordering::AcqRel) + 1;
+        let Some(app) = self.me.upgrade() else { return };
+        self.rt.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            if app.display_changes.load(Ordering::Acquire) != change {
+                return;
+            }
+            app.injector.displays_changed();
+            app.send_displays(app.link());
+            let remotes = app.remotes.lock().unwrap().clone();
+            app.send_displays(remotes);
+        });
     }
 
     fn screen_locked(&self) {

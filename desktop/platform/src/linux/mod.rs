@@ -2,12 +2,17 @@
 //! Wayland sessions aren't supported yet (no global input capture or injection there
 //! without libei and portals).
 
+mod inject;
 mod keymap;
+pub mod monitors;
+pub mod presence;
 #[cfg_attr(not(feature = "opus"), allow(dead_code))] // capture is only used with libopus
 pub mod mic;
 #[cfg(feature = "h264")]
 pub mod screen;
 pub mod viewer;
+
+pub use inject::Injector;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -17,7 +22,7 @@ use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
     ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, GrabMode, ModMask, Window, WindowClass,
 };
-use x11rb::protocol::xtest::ConnectionExt as _;
+use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
 
 use crate::{Delegate, Hotkey, Input, MenuEntry};
@@ -27,8 +32,7 @@ struct X {
     root: Window,
     /// Ours, unmapped: wakes the event loop to quit.
     window: Window,
-    width: u16,
-    height: u16,
+    screen: usize,
 }
 
 static X: OnceLock<X> = OnceLock::new();
@@ -42,11 +46,11 @@ fn x() -> Option<&'static X> {
     }
     let (conn, screen) = RustConnection::connect(None).ok()?;
     let s = &conn.setup().roots[screen];
-    let (root, width, height) = (s.root, s.width_in_pixels, s.height_in_pixels);
+    let root = s.root;
     let window = conn.generate_id().ok()?;
     conn.create_window(0, window, root, 0, 0, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &CreateWindowAux::new()).ok()?;
     conn.flush().ok()?;
-    let _ = X.set(X { conn, root, window, width, height });
+    let _ = X.set(X { conn, root, window, screen });
     X.get()
 }
 
@@ -56,8 +60,18 @@ const BUTTON_PRESS: u8 = 4;
 const BUTTON_RELEASE: u8 = 5;
 const MOTION_NOTIFY: u8 = 6;
 
-fn center(x: &X) -> (i16, i16) {
-    ((x.width / 2) as i16, (x.height / 2) as i16)
+/// Where the pointer is parked while controlling the peer: the middle of the main monitor.
+static CENTER: Mutex<(i16, i16)> = Mutex::new((0, 0));
+
+fn center() -> (i16, i16) {
+    *CENTER.lock().unwrap()
+}
+
+fn find_center(x: &X) {
+    let all = monitors::list(&x.conn, x.screen);
+    if let Some(d) = all.iter().find(|d| d.main).or(all.first()) {
+        *CENTER.lock().unwrap() = ((d.left + d.width as i32 / 2) as i16, (d.top + d.height as i32 / 2) as i16);
+    }
 }
 
 /// The modifiers as X reports them in a key event's state.
@@ -90,7 +104,8 @@ pub mod capture {
             let _ = c.grab_keyboard(false, x.root, x11rb::CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC);
             let cursor = invisible_cursor(x).unwrap_or(x11rb::NONE); // the parked pointer is hidden
             let _ = c.grab_pointer(false, x.root, mask, GrabMode::ASYNC, GrabMode::ASYNC, x11rb::NONE, cursor, x11rb::CURRENT_TIME);
-            let (cx, cy) = center(x);
+            find_center(x);
+            let (cx, cy) = center();
             let _ = c.warp_pointer(x11rb::NONE, x.root, 0, 0, 0, 0, cx, cy);
         } else {
             let _ = c.ungrab_keyboard(x11rb::CURRENT_TIME);
@@ -115,110 +130,6 @@ pub mod capture {
             let _ = c.free_pixmap(pixmap);
             Some(cursor)
         })
-    }
-}
-
-/// Replays the peer's input with XTest: absolute pointer positions, keys by keycode.
-#[derive(Default)]
-pub struct Injector {
-    pos: Mutex<(f64, f64)>,
-}
-
-impl Injector {
-    fn fake(&self, kind: u8, detail: u8, x_: i16, y_: i16) {
-        if let Some(x) = x() {
-            let _ = x.conn.xtest_fake_input(kind, detail, x11rb::CURRENT_TIME, x.root, x_, y_, 0);
-            let _ = x.conn.flush();
-        }
-    }
-
-    pub fn begin(&self) {
-        let Some(x) = x() else { return };
-        if let Ok(Ok(p)) = x.conn.query_pointer(x.root).map(|c| c.reply()) {
-            *self.pos.lock().unwrap() = (p.root_x as f64, p.root_y as f64);
-        }
-    }
-
-    pub fn end(&self) {}
-
-    pub fn motion(&self, dx: i64, dy: i64) {
-        let Some(x) = x() else { return };
-        let (px, py) = {
-            let mut p = self.pos.lock().unwrap();
-            p.0 = (p.0 + dx as f64).clamp(0.0, x.width as f64 - 1.0);
-            p.1 = (p.1 + dy as f64).clamp(0.0, x.height as f64 - 1.0);
-            *p
-        };
-        self.fake(MOTION_NOTIFY, 0, px as i16, py as i16);
-    }
-
-    pub fn warp(&self, fx: u16, fy: u16, _display: u32) {
-        let Some(x) = x() else { return };
-        let (px, py) = (fx as f64 / 65535.0 * (x.width as f64 - 1.0), fy as f64 / 65535.0 * (x.height as f64 - 1.0));
-        *self.pos.lock().unwrap() = (px, py);
-        self.fake(MOTION_NOTIFY, 0, px as i16, py as i16);
-    }
-
-    pub fn button(&self, button: u8, down: bool) {
-        // Wire: 0 left, 1 right, 2 middle, 3 back, 4 forward. X: 1 left, 2 middle, 3 right, 8, 9.
-        let b = match button {
-            0 => 1,
-            1 => 3,
-            2 => 2,
-            3 => 8,
-            4 => 9,
-            _ => return,
-        };
-        self.fake(if down { BUTTON_PRESS } else { BUTTON_RELEASE }, b, 0, 0);
-    }
-
-    fn click(&self, b: u8, times: u32) {
-        for _ in 0..times.min(50) {
-            self.fake(BUTTON_PRESS, b, 0, 0);
-            self.fake(BUTTON_RELEASE, b, 0, 0);
-        }
-    }
-
-    /// Notches; up and left positive. X: 4 up, 5 down, 6 left, 7 right.
-    pub fn wheel(&self, dx: i16, dy: i16) {
-        self.click(if dy > 0 { 4 } else { 5 }, dy.unsigned_abs() as u32);
-        self.click(if dx > 0 { 6 } else { 7 }, dx.unsigned_abs() as u32);
-    }
-
-    /// Pixels, as notches (about ten pixels each); remainders carry over.
-    pub fn scroll(&self, dx: i64, dy: i64) {
-        static REST: Mutex<(i64, i64)> = Mutex::new((0, 0));
-        let (nx, ny) = {
-            let mut r = REST.lock().unwrap();
-            r.0 += dx;
-            r.1 += dy;
-            let n = (r.0 / 10, r.1 / 10);
-            r.0 -= n.0 * 10;
-            r.1 -= n.1 * 10;
-            n
-        };
-        self.wheel(nx as i16, ny as i16);
-    }
-
-    pub fn key(&self, hid: u16, down: bool) {
-        if let Some(code) = keymap::evdev(hid) {
-            self.fake(if down { KEY_PRESS } else { KEY_RELEASE }, code + 8, 0, 0);
-        }
-    }
-
-    pub fn consumer(&self, usage: u16, down: bool) {
-        if let Some(code) = keymap::media_evdev(usage) {
-            self.fake(if down { KEY_PRESS } else { KEY_RELEASE }, code + 8, 0, 0);
-        }
-    }
-
-    /// Typing arbitrary text needs a keymap per character; not done yet.
-    pub fn text(&self, _text: &str) {
-        tracing::debug!("typing text isn't supported on X11 yet");
-    }
-
-    pub fn lock_screen(&self) {
-        let _ = std::process::Command::new("loginctl").arg("lock-session").spawn();
     }
 }
 
@@ -313,6 +224,8 @@ pub mod ui {
         let x = x().ok_or_else(|| anyhow::anyhow!("no X11 display (Wayland sessions aren't supported yet)"))?;
         capture::set_hotkey(hotkey);
         grab_hotkey(x, &hotkey);
+        let _ = x.conn.randr_select_input(x.root, randr::NotifyMask::SCREEN_CHANGE | randr::NotifyMask::CRTC_CHANGE);
+        let _ = x.conn.flush();
         let tray = Tray { delegate: delegate.clone(), menu: vec![], tooltip: "KVM".into() };
         match tray.spawn() {
             Ok(handle) => {
@@ -392,13 +305,17 @@ pub mod ui {
                 send(input);
             }
             Event::MotionNotify(e) if remote => {
-                let (cx, cy) = center(x);
+                let (cx, cy) = center();
                 let (dx, dy) = ((e.root_x - cx) as i64, (e.root_y - cy) as i64);
                 if dx != 0 || dy != 0 {
                     send(Input::Motion { dx, dy });
                     let _ = x.conn.warp_pointer(x11rb::NONE, x.root, 0, 0, 0, 0, cx, cy);
                     let _ = x.conn.flush();
                 }
+            }
+            Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
+                find_center(x);
+                delegate.displays_changed();
             }
             _ => {}
         }

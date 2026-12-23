@@ -28,6 +28,10 @@ pub fn evdev(hid: u16) -> Option<u8> {
     (code != NONE).then_some(code)
 }
 
+pub fn is_modifier(evdev: u8) -> bool {
+    MODIFIERS.contains(&evdev)
+}
+
 pub fn hid(evdev: u8) -> Option<u16> {
     if evdev == NONE {
         return None;
@@ -47,6 +51,14 @@ const MEDIA: &[(u16, u8)] = &[
     (0xB5, 163), // next song
     (0xB6, 165), // previous song
     (0xB7, 166), // stop
+    (0x6F, 225), // screen brighter
+    (0x70, 224), // screen darker
+    (0xB8, 161), // eject
+    (0xB3, 208), // fast forward
+    (0xB4, 168), // rewind
+    (0x79, 230), // keyboard light up
+    (0x7A, 229), // keyboard light down
+    (0x7C, 228), // keyboard light on or off
 ];
 
 pub fn media_evdev(usage: u16) -> Option<u8> {
