@@ -19,7 +19,7 @@ const PIXELS_PER_NOTCH: i64 = 30;
 const ZOOM_PER_NOTCH: i32 = 1_000;
 /// A spare keycode isn't given another character sooner than this after its last use: apps
 /// look the character up when they get to the key, not when it is sent.
-const REUSE_AFTER: Duration = Duration::from_millis(150);
+const REUSE_AFTER: Duration = Duration::from_millis(400);
 
 const CTRL: u8 = 29;
 const SHIFT: u8 = 42;

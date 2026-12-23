@@ -1,0 +1,59 @@
+#!/bin/bash
+# The app itself, driven over the network by kvm-cli as the Mac (or an iPhone) would.
+#   desktop/linux/test/run.sh desktop/linux/test/e2e.sh
+set -u
+cd /tmp
+(cd /src && cargo build -q -p kvm-core -p kvm-desktop --bins) || exit 1
+kvm=/target/debug/kvm cli=/target/debug/kvm-cli
+failed=0
+check() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; failed=1; fi; }
+layout() { xrandr | grep ' connected\|\*' | tr -s ' '; }
+
+export XDG_CONFIG_HOME=/tmp/config
+mkdir -p $XDG_CONFIG_HOME/kvm
+"$cli" --state /tmp/viewer --name Viewer id > ids
+viewer=$(tail -1 ids)
+"$cli" --state $XDG_CONFIG_HOME/kvm id > ids
+host=$(tail -1 ids)
+echo "{\"peer_id\": \"$viewer\", \"peer_name\": \"Viewer\", \"lock_together\": false}" > $XDG_CONFIG_HOME/kvm/config.json
+start() { "$kvm" & app=$!; sleep 2; }
+run() { timeout -s INT "$1" "$cli" --state /tmp/viewer --name Viewer run --peer "$host" "${@:2}" > out 2>&1; }
+
+before=$(layout)
+start
+LC_ALL=C.UTF-8 xterm -u8 -e 'stty -echo -icanon min 1; exec cat > /tmp/typed' & term=$!
+sleep 1
+ffmpeg -v error -re -f lavfi -i sine=frequency=440:duration=60 -ac 2 -f pulse kvm-test & tone=$!
+run 12 --view 9 --audio --cursor --save /tmp/shown.h264 \
+    --do "enter; abs 0.02 0.02 0; wait 300; text perché 😀 ciao; wait 700; abs 0.5 0.5 0; confine 4294967295 15; wait 300; move -3000 0; move -100 0; wait 300; leave"
+kill $tone $term
+check "typed text" '[ "$(cat typed)" = "perché 😀 ciao" ]'
+check "display list with frames" 'grep -q "DisplayList.*frame" out'
+check "left past the edge" 'grep -q EdgeExit out'
+check "pointer's look" 'grep -q "CursorImage: shape" out'
+check "pointer's place" 'grep -q "pointer: .*positions/s" out'
+check "sound" 'grep -q "sound: \(9\|1[01]\)[0-9]* packets/s" out'
+ffmpeg -v error -y -i shown.h264 -update 1 shown.png
+check "picture" '[ "$(identify -format %wx%h shown.png)" = 1920x1080 ]'
+[ $failed = 0 ] || cat out
+
+# Fitted while viewed, and as before afterwards, also after a crash.
+run 6 --view 10 --fit 2 --size 1194x834 & viewing=$!
+sleep 4
+check "desktop fitted" '[ "$(layout)" != "$before" ]'
+wait $viewing; sleep 1
+check "desktop put back" '[ "$(layout)" = "$before" ]'
+run 6 --view 10 --fit 2 --size 1194x834 & viewing=$!
+sleep 4
+kill -9 $app; wait $viewing
+check "still fitted after a crash" '[ "$(layout)" != "$before" ]'
+start
+check "put back at the next start" '[ "$(layout)" = "$before" ]'
+run 6 --view 10 --fit 2 --size 1194x834 & viewing=$!
+sleep 4
+check "fitted again" '[ "$(layout)" != "$before" ]'
+kill $app; wait $app
+check "put back when told to quit" '[ "$(layout)" = "$before" ]'
+wait $viewing
+[ $failed = 0 ] || cat $XDG_CONFIG_HOME/kvm/kvm.log
+exit $failed

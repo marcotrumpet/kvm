@@ -4,7 +4,7 @@
 //! Microphone Feed" null sink, whose monitor is remapped into the "KVM Microphone" source
 //! that call apps can choose (made with pactl).
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
@@ -85,7 +85,7 @@ pub fn available() -> bool {
 /// Capturing while alive.
 pub struct Capture {
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    thread: JoinHandle<()>,
 }
 
 /// The sound server's connection, for the capture thread.
@@ -96,16 +96,22 @@ unsafe impl Send for Simple {}
 impl Capture {
     /// Starts capturing; `sink` gets mono samples and their rate. None without a sound
     /// server or microphone.
-    pub fn start(mut sink: SampleSink) -> Option<Capture> {
+    pub fn start(sink: SampleSink) -> Option<Capture> {
+        Self::start_from(None, 1, c"Microphone for the other computer", sink)
+    }
+
+    /// From a source by name (None: the default microphone), with its channels interleaved.
+    pub fn start_from(source: Option<&CStr>, channels: u8, what: &CStr, mut sink: SampleSink) -> Option<Capture> {
         let api = api()?;
-        let spec = SampleSpec { format: PA_SAMPLE_FLOAT32LE, rate: RATE, channels: 1 };
+        let chunk = CHUNK * channels as usize;
+        let spec = SampleSpec { format: PA_SAMPLE_FLOAT32LE, rate: RATE, channels };
         // Small fragments, so each read returns as soon as 10 ms are in.
         let attr = BufferAttr {
             maxlength: u32::MAX,
             tlength: u32::MAX,
             prebuf: u32::MAX,
             minreq: u32::MAX,
-            fragsize: (CHUNK * 4) as u32,
+            fragsize: (chunk * 4) as u32,
         };
         let mut error = 0;
         let simple = unsafe {
@@ -113,8 +119,8 @@ impl Capture {
                 std::ptr::null(),
                 c"KVM".as_ptr(),
                 PA_STREAM_RECORD,
-                std::ptr::null(),
-                c"Microphone for the other computer".as_ptr(),
+                source.map_or(std::ptr::null(), CStr::as_ptr),
+                what.as_ptr(),
                 &spec,
                 std::ptr::null(),
                 &attr,
@@ -122,7 +128,7 @@ impl Capture {
             )
         };
         if simple.is_null() {
-            tracing::warn!("no microphone (PulseAudio error {error})");
+            tracing::warn!("can't record (PulseAudio error {error}): {what:?}");
             return None;
         }
         let simple = Simple(simple);
@@ -132,12 +138,12 @@ impl Capture {
             .name("microphone".into())
             .spawn(move || {
                 let simple = simple;
-                let mut buffer = vec![0f32; CHUNK];
+                let mut buffer = vec![0f32; chunk];
                 while !flag.load(Ordering::Acquire) {
                     let mut error = 0;
-                    let read = unsafe { (api.read)(simple.0, buffer.as_mut_ptr().cast(), CHUNK * 4, &mut error) };
+                    let read = unsafe { (api.read)(simple.0, buffer.as_mut_ptr().cast(), chunk * 4, &mut error) };
                     if read < 0 {
-                        tracing::warn!("reading the microphone: PulseAudio error {error}");
+                        tracing::warn!("recording: PulseAudio error {error}");
                         break;
                     }
                     sink(&buffer, RATE);
@@ -145,16 +151,20 @@ impl Capture {
                 unsafe { (api.free)(simple.0) };
             })
             .ok()?;
-        Some(Capture { stop, thread: Some(thread) })
+        Some(Capture { stop, thread })
+    }
+
+    /// The sound server went away.
+    #[cfg_attr(not(feature = "opus"), allow(dead_code))]
+    pub fn ended(&self) -> bool {
+        self.thread.is_finished()
     }
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
+        // Not waited for: a source that went silent for good would hold up the caller.
         self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }
 
@@ -168,7 +178,7 @@ pub struct VirtualMicrophone {
     modules: Vec<u32>,
 }
 
-fn pactl(args: &[&str]) -> Option<String> {
+pub(super) fn pactl(args: &[&str]) -> Option<String> {
     let out = std::process::Command::new("pactl").args(args).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }

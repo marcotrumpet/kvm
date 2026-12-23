@@ -43,8 +43,10 @@ opus = { version = "0.4", optional = true } # the microphone, for the Mac
 openh264 = { version = "=0.9.9", optional = true } # H.264 for sharing the screen (Linux has no system encoder)
 arboard = { version = "3.7", default-features = false }
 ksni = { version = "0.3", features = ["blocking"] }
-libloading = "0.9" # the system's FFmpeg, for viewing the peer's screen
-x11rb = { version = "0.13", features = ["randr", "xfixes", "xkb", "xtest"] }
+libc = "0.2" # shared memory with the X server
+libloading = "0.9" # the system's FFmpeg, for viewing the peer's screen and encoding this one on the GPU
+png = "0.18" # the pointer's picture
+x11rb = { version = "0.13", features = ["damage", "randr", "shm", "xfixes", "xkb", "xtest"] }
 
 [features]
 default = ["h264", "opus"]

@@ -2,14 +2,19 @@
 //! Wayland sessions aren't supported yet (no global input capture or injection there
 //! without libei and portals).
 
+pub mod cursor;
 mod inject;
 mod keymap;
+#[cfg_attr(not(feature = "h264"), allow(dead_code))] // only for sharing the screen
+pub mod layout;
 pub mod monitors;
 pub mod presence;
 #[cfg_attr(not(feature = "opus"), allow(dead_code))] // capture is only used with libopus
 pub mod mic;
 #[cfg(feature = "h264")]
 pub mod screen;
+#[cfg(feature = "opus")]
+pub mod sound;
 pub mod viewer;
 
 pub use inject::Injector;
@@ -222,6 +227,7 @@ pub mod ui {
     /// Runs the X event loop on this thread until [`quit`].
     pub fn run(delegate: Arc<dyn Delegate>, hotkey: Hotkey) -> anyhow::Result<()> {
         let x = x().ok_or_else(|| anyhow::anyhow!("no X11 display (Wayland sessions aren't supported yet)"))?;
+        layout::restore_leftover();
         capture::set_hotkey(hotkey);
         grab_hotkey(x, &hotkey);
         let _ = x.conn.randr_select_input(x.root, randr::NotifyMask::SCREEN_CHANGE | randr::NotifyMask::CRTC_CHANGE);

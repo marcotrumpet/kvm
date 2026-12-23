@@ -6,7 +6,10 @@ use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use kvm_platform::Injector;
+use kvm_platform::cursor::CursorChange;
+use kvm_platform::screen::ScreenHost;
+use kvm_platform::video::ScreenParams;
+use kvm_platform::{CursorSource, Injector};
 
 /// One test at a time: they share the pointer and the keyboard.
 fn desktop() -> Option<MutexGuard<'static, ()>> {
@@ -185,4 +188,126 @@ fn scrolls_and_zooms_in_notches() {
         events.split("\n\n").filter(|e| e.contains("ButtonPress") && e.contains(&what)).count()
     };
     assert_eq!((count("0x0", 4), count("0x4", 5)), (3, 2), "{events}");
+}
+
+// MARK: Sharing the screen
+
+type Payloads = std::sync::Arc<Mutex<Vec<Vec<u8>>>>;
+
+fn view(change: impl FnOnce(&mut ScreenParams)) -> (ScreenHost, Payloads) {
+    let mut params = ScreenParams {
+        max_width: 1920, max_height: 1080, fps: 30, bitrate_kbps: 8000, display: 0, fit_host: 0, text_size: 0, draw_cursor: false,
+    };
+    change(&mut params);
+    let payloads = Payloads::default();
+    let to = payloads.clone();
+    let sink = Box::new(move |payload, _| {
+        to.lock().unwrap().push(payload);
+        true
+    });
+    (ScreenHost::start(params, sink, Box::new(|| true)), payloads)
+}
+
+/// The picture last sent, as ffmpeg decodes it: (width, height, gray average 0..=255).
+fn shown(payloads: &Payloads) -> (u32, u32, f64) {
+    let mut stream = Vec::new();
+    for payload in payloads.lock().unwrap().iter() {
+        stream.extend(kvm_platform::video::unpack(payload).unwrap().2);
+    }
+    std::fs::write("/tmp/kvm-shown.h264", stream).unwrap();
+    sh("rm -f /tmp/kvm-shown.png; ffmpeg -v error -i /tmp/kvm-shown.h264 -update 1 /tmp/kvm-shown.png");
+    let out = sh("convert /tmp/kvm-shown.png -format '%w %h %[fx:mean*255]' info:");
+    let v: Vec<f64> = out.split(' ').map(|v| v.parse().unwrap()).collect();
+    (v[0] as u32, v[1] as u32, v[2])
+}
+
+/// Every monitor's name and place.
+fn arrangement() -> Vec<(String, i32, i32, u32, u32, bool)> {
+    let all = kvm_platform::screen::displays();
+    all.into_iter().map(|d| (d.name, d.left, d.top, d.width, d.height, d.main)).collect()
+}
+
+#[test]
+fn shares_what_is_drawn() {
+    let Some(_one) = desktop() else { return };
+    sh("xsetroot -solid '#202020'");
+    let (host, payloads) = view(|_| {});
+    wait_for("a frame", || !payloads.lock().unwrap().is_empty());
+    std::thread::sleep(Duration::from_millis(500));
+    let (w, h, gray) = shown(&payloads);
+    assert!((w, h) == (1920, 1080) && (gray - 32.0).abs() < 4.0, "{w}x{h} {gray}");
+    // Nothing drawn: nothing sent.
+    let before = payloads.lock().unwrap().len();
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(payloads.lock().unwrap().len(), before);
+    sh("xsetroot -solid '#c0c0c0'");
+    std::thread::sleep(Duration::from_millis(500));
+    let (_, _, gray) = shown(&payloads);
+    assert!((gray - 192.0).abs() < 4.0, "{gray}");
+    drop(host);
+}
+
+#[test]
+fn lays_out_the_desktop_for_the_viewer_and_puts_it_back() {
+    let Some(_one) = desktop() else { return };
+    let before = arrangement();
+    let (host, payloads) = view(|p| (p.fit_host, p.max_width, p.max_height) = (2, 1194, 834));
+    let main = || arrangement().into_iter().find(|d| d.5).unwrap();
+    wait_for("the viewer's shape", || main() != before[0]);
+    let (_, _, _, w, h, _) = main();
+    assert!((w as f64 / h as f64 - 1194.0 / 834.0).abs() < 0.02, "{w}x{h}");
+    // The second monitor still touches the first.
+    assert_eq!(arrangement().iter().find(|d| d.0 == "DUMMY1").unwrap().1, w as i32);
+    wait_for("a frame", || !payloads.lock().unwrap().is_empty());
+    let (sw, sh, _) = shown(&payloads);
+    assert!(sw <= 1194 && sh <= 834 && (sw as f64 / sh as f64 - 1194.0 / 834.0).abs() < 0.02, "{sw}x{sh}");
+    drop(host);
+    assert_eq!(arrangement(), before);
+
+    let (host, _payloads) = view(|p| (p.fit_host, p.max_width, p.max_height) = (3, 1194, 834));
+    wait_for("an extra screen", || arrangement().len() == before.len() + 1);
+    let extra = main();
+    assert_eq!(extra.1, 3200, "past the others: {extra:?}");
+    drop(host);
+    assert_eq!(arrangement(), before);
+}
+
+#[test]
+fn follows_the_pointer_for_the_viewer() {
+    let Some(_one) = desktop() else { return };
+    let changes = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let to = changes.clone();
+    let source = CursorSource::start(0, Box::new(move |c| {
+        to.lock().unwrap().push(c);
+        true
+    }));
+    assert!(source.is_some());
+    sh("xdotool mousemove 960 540");
+    let last = || changes.lock().unwrap().iter().rev().find(|c| matches!(c, CursorChange::Position { .. })).cloned();
+    wait_for("the middle", || {
+        matches!(last(), Some(CursorChange::Position { x: 32000..=33500, y: 32000..=33500, visible: true, shape: 1.. }))
+    });
+    sh("xdotool mousemove 2000 500");
+    wait_for("leaving the display", || matches!(last(), Some(CursorChange::Position { visible: false, .. })));
+    let changes = changes.lock().unwrap();
+    let look = changes.iter().find_map(|c| if let CursorChange::Look(l) = c { Some(l) } else { None }).unwrap();
+    assert!(look.png.starts_with(b"\x89PNG") && look.width > 0 && look.display_width == 1920);
+}
+
+#[test]
+fn sends_what_is_played() {
+    let Some(_one) = desktop() else { return };
+    let payloads = Payloads::default();
+    let to = payloads.clone();
+    let sound = kvm_platform::sound::SystemSound::start(std::sync::Arc::new(move |p| to.lock().unwrap().push(p)));
+    assert!(sound.is_some());
+    let mut tone = Command::new("sh")
+        .args(["-c", "exec ffmpeg -v error -re -f lavfi -i sine=frequency=440:duration=6 -ac 2 -f pulse kvm-test"])
+        .spawn()
+        .unwrap();
+    wait_for("sound", || payloads.lock().unwrap().iter().filter(|p| p.len() > 100).count() > 50);
+    let _ = tone.kill();
+    let _ = tone.wait();
+    let payloads = payloads.lock().unwrap();
+    assert!(payloads.iter().all(|p| p[0] == 2), "Opus packets"); // see docs/protocol.md, Sound
 }

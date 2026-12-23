@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use openh264::OpenH264API;
 use openh264::encoder::{
-    BitRate, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, RateControlMode, UsageType,
+    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, RateControlMode, UsageType,
 };
 use openh264::formats::YUVBuffer;
 
@@ -34,6 +34,7 @@ fn build(fps: u32, kbps: u32) -> Result<Encoder, openh264::Error> {
         .bitrate(BitRate::from_bps(kbps.saturating_mul(1000)))
         .max_frame_rate(FrameRate::from_hz(fps as f32))
         .intra_frame_period(IntraFramePeriod::from_num_frames(fps * 10))
+        .complexity(Complexity::Low)
         .skip_frames(false);
     Encoder::with_api_config(OpenH264API::from_source(), config)
 }

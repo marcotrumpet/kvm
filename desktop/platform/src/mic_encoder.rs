@@ -50,6 +50,38 @@ impl MicEncoder {
     }
 }
 
+/// The computer's sound for a viewer: 48 kHz interleaved stereo in, payloads of the same
+/// kind out, tuned for music.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct SoundEncoder {
+    opus: Encoder,
+    pending: Vec<f32>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl SoundEncoder {
+    pub fn new() -> Result<SoundEncoder, opus::Error> {
+        let mut opus = Encoder::new(RATE, Channels::Stereo, Application::Audio)?;
+        opus.set_bitrate(Bitrate::Bits(128_000))?;
+        Ok(SoundEncoder { opus, pending: Vec::new() })
+    }
+
+    pub fn push(&mut self, samples: &[f32]) -> Vec<Vec<u8>> {
+        self.pending.extend_from_slice(samples);
+        let mut payloads = Vec::new();
+        while self.pending.len() >= FRAME * 2 {
+            // Small enough for a datagram.
+            let packet = self.opus.encode_vec_float(&self.pending[..FRAME * 2], 1000);
+            self.pending.drain(..FRAME * 2);
+            match packet {
+                Ok(packet) => payloads.push([&[KIND_OPUS], packet.as_slice()].concat()),
+                Err(err) => tracing::warn!("encoding the sound: {err}"),
+            }
+        }
+        payloads
+    }
+}
+
 /// Linear resampling to 48 kHz, carrying `pos` and the last sample `prev` across calls.
 fn resample(input: &[f32], rate: u32, pos: &mut f64, prev: &mut f32, out: &mut Vec<f32>) {
     if input.is_empty() || rate == 0 {

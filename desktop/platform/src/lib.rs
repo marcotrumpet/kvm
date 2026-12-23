@@ -90,11 +90,15 @@ pub trait Delegate: Send + Sync + 'static {
     fn displays_changed(&self) {}
 }
 
+pub mod cursor;
 pub mod pointer;
 pub mod video;
 
 #[cfg(any(target_os = "linux", test))]
 mod avcodec;
+#[cfg(any(all(target_os = "linux", feature = "h264"), test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod ff_encoder;
 
 #[cfg(any(all(any(windows, target_os = "linux"), feature = "opus"), test))]
 mod mic_encoder;
@@ -102,6 +106,10 @@ mod mic_encoder;
 pub mod microphone;
 #[cfg(not(all(any(windows, target_os = "linux"), feature = "opus")))]
 pub use unsupported::microphone;
+#[cfg(all(target_os = "linux", feature = "opus"))]
+pub use linux::sound;
+#[cfg(not(all(target_os = "linux", feature = "opus")))]
+pub use unsupported::sound;
 #[cfg(target_os = "linux")]
 pub mod mic_feed;
 #[cfg(not(target_os = "linux"))]
@@ -113,12 +121,14 @@ pub mod h264;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+pub use unsupported::CursorSource;
+#[cfg(windows)]
 pub use windows::{Injector, capture, clipboard, dialog, screen, system_proxy, ui, updater, viewer};
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{Injector, capture, clipboard, dialog, system_proxy, ui, updater, viewer};
+pub use linux::{Injector, capture, clipboard, cursor::CursorSource, dialog, system_proxy, ui, updater, viewer};
 #[cfg(all(target_os = "linux", feature = "h264"))]
 pub use linux::screen;
 #[cfg(all(target_os = "linux", not(feature = "h264")))]
@@ -128,4 +138,4 @@ pub use unsupported::screen;
 /// h264 feature, sending the microphone without the opus feature, receiving it on Windows.
 mod unsupported;
 #[cfg(not(any(windows, target_os = "linux")))]
-pub use unsupported::{Injector, capture, clipboard, dialog, screen, system_proxy, ui, updater, viewer};
+pub use unsupported::{CursorSource, Injector, capture, clipboard, dialog, screen, system_proxy, ui, updater, viewer};

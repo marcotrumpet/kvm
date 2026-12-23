@@ -47,6 +47,32 @@ enum Command {
         /// View the peer's (synthetic) screen for this many seconds and report frame stats.
         #[arg(long)]
         view: Option<u64>,
+        /// Largest picture to ask for when viewing.
+        #[arg(long, default_value = "1920x1080", value_parser = parse_size)]
+        size: (u16, u16),
+        /// Lay out the peer's desktop for the viewer: 1 its size, 2 its shape, 3 an extra screen.
+        #[arg(long, default_value_t = 0)]
+        fit: u8,
+        /// Desktop size on the peer: 1 smaller text, 2 larger, 3 largest.
+        #[arg(long, default_value_t = 0)]
+        text_size: u8,
+        /// Which of the peer's displays to view (an id from its list).
+        #[arg(long, default_value_t = 0)]
+        display: u32,
+        /// Ask for the peer's sound too.
+        #[arg(long)]
+        audio: bool,
+        /// Ask for the pointer separately from the picture.
+        #[arg(long)]
+        cursor: bool,
+        /// Append the frames received to this file, as H.264 (for ffmpeg).
+        #[arg(long)]
+        save: Option<PathBuf>,
+        /// Input to send, separated by semicolons: "enter; text ciao; abs 0.5 0.5 0;
+        /// move 100 0; key 04; button 0; scroll 0 30; wheel 0 1; gesture 0 1 500;
+        /// confine 0 15; wait 500; leave".
+        #[arg(long = "do")]
+        script: Option<String>,
         /// Bitrate to ask for when viewing, in kbit/s.
         #[arg(long, default_value_t = 8000)]
         kbps: u32,
@@ -110,13 +136,28 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|_| "kvm-cli".into())
     });
     let node = Node::bind(&state, host).await?;
-    let (peer, synthetic, bench, view, kbps, send, clip, clip_files) = match cli.command {
-        Command::Run { peer, synthetic, bench, view, kbps, send, clip, clip_files, downloads } => {
+    let (peer, synthetic, bench, view, asked, save, script, send, clip, clip_files) = match cli.command {
+        Command::Run {
+            peer, synthetic, bench, view, size, fit, text_size, display, audio, cursor, save, script, kbps, send, clip, clip_files,
+            downloads,
+        } => {
             if let Some(dir) = downloads {
                 kvm_core::set_clipboard_dir(dir.join("clipboard"));
                 kvm_core::set_download_dir(dir);
             }
-            (peer, synthetic, bench, view, kbps, send, clip, clip_files)
+            let asked = VideoParams {
+                max_width: size.0,
+                max_height: size.1,
+                fps: 60,
+                bitrate_kbps: kbps,
+                prefer: 0,
+                display,
+                fit_host: fit,
+                codecs: if cursor { kvm_core::video::DRAWS_CURSOR } else { 0 },
+                audio,
+                text_size,
+            };
+            (peer, synthetic, bench, view, asked, save, script, send, clip, clip_files)
         }
         Command::Id => {
             println!("{}", node.id());
@@ -140,6 +181,7 @@ async fn main() -> Result<()> {
     let mut view_until: Option<Instant> = None;
     let (mut frames, mut frame_bytes, mut keyframes, mut keyframe_requests) = (0u64, 0u64, 0u64, 0u64);
     let mut window = Stats::default();
+    let (mut sounds, mut sound_bytes, mut positions, mut position) = (0u64, 0u64, 0u64, (0, 0, false, 0));
     let mut tick = tokio::time::interval(Duration::from_secs(1));
 
     loop {
@@ -191,6 +233,9 @@ async fn main() -> Result<()> {
                     frames += 1;
                     frame_bytes += payload.len() as u64;
                     keyframes += keyframe as u64;
+                    if let Some(path) = &save {
+                        save_frame(path, &payload);
+                    }
                 }
                 Event::Connected { .. } => {
                     println!("{event:?}");
@@ -204,10 +249,13 @@ async fn main() -> Result<()> {
                         }
                         if let Some(secs) = view {
                             view_until = Some(Instant::now() + Duration::from_secs(secs));
-                            link.request_video(VideoParams { max_width: 1920, max_height: 1080, fps: 60, bitrate_kbps: kbps, prefer: 0, display: 0, fit_host: 0, codecs: 0, audio: false, text_size: 0 });
+                            link.request_video(asked);
                         }
                         if let Some(secs) = synthetic {
                             tokio::spawn(synthetic_input(link.clone(), secs));
+                        }
+                        if let Some(script) = script.clone() {
+                            tokio::spawn(scripted_input(link.clone(), script));
                         }
                         if let Some(secs) = bench {
                             bench_until = Some(Instant::now() + Duration::from_secs(secs));
@@ -215,6 +263,20 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
+                Event::Audio(payload) => {
+                    sounds += 1;
+                    sound_bytes += payload.len() as u64;
+                }
+                Event::Cursor { x, y, visible, shape, .. } => {
+                    positions += 1;
+                    position = (x, y, visible, shape);
+                }
+                Event::CursorImage(image) => println!(
+                    "CursorImage: shape {}, {}x{} at {},{}, {} bytes, display {}x{}",
+                    image.shape, image.width, image.height, image.hot_x, image.hot_y, image.png.len(),
+                    image.display_width, image.display_height
+                ),
+                Event::DisplayList(json) => println!("DisplayList: {}", String::from_utf8_lossy(&json)),
                 other => println!("{other:?}"),
             },
             _ = tick.tick() => {
@@ -226,6 +288,14 @@ async fn main() -> Result<()> {
                     println!("  video: {frames} frames/s, {:.1} Mbit/s, {keyframes} keyframes, {keyframe_requests} keyframe requests",
                         frame_bytes as f64 * 8.0 / 1e6);
                     (frames, frame_bytes, keyframes) = (0, 0, 0);
+                }
+                if sounds > 0 {
+                    println!("  sound: {sounds} packets/s, {:.0} kbit/s", sound_bytes as f64 * 8.0 / 1e3);
+                    (sounds, sound_bytes) = (0, 0);
+                }
+                if positions > 0 {
+                    println!("  pointer: {positions} positions/s, last {position:?}");
+                    positions = 0;
                 }
                 if view_until.is_some_and(|t| Instant::now() >= t) {
                     view_until = None;
@@ -324,6 +394,71 @@ async fn synthetic_input(link: Arc<Link>, secs: u64) {
     // Shift is still held: the peer must release it when control leaves.
     link.leave();
     println!("synthetic: sent {sent} motion updates (expect peer dx={sent}), 'a' tap, shift held then leave");
+}
+
+fn parse_size(s: &str) -> Result<(u16, u16), String> {
+    let parsed = s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+    parsed.ok_or_else(|| "a size like 1920x1080".into())
+}
+
+/// Input from `--do`.
+async fn scripted_input(link: Arc<Link>, script: String) {
+    for step in script.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let (what, rest) = step.split_once(' ').unwrap_or((step, ""));
+        let n: Vec<f64> = rest.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+        let at = |i: usize| n.get(i).copied().unwrap_or(0.0);
+        match what {
+            "enter" => link.enter(),
+            "leave" => link.leave(),
+            "wait" => tokio::time::sleep(Duration::from_millis(at(0) as u64)).await,
+            "text" => link.send_text(rest.replace("\\n", "\n")),
+            "abs" => link.pointer_abs((at(0) * 65535.0) as u16, (at(1) * 65535.0) as u16, at(2) as u32),
+            "move" => link.send_motion(at(0) as i64, at(1) as i64, 0, 0),
+            "scroll" => link.send_motion(0, 0, at(0) as i64, at(1) as i64),
+            "wheel" => link.send_wheel(at(0) as i16, at(1) as i16),
+            "gesture" => link.send_gesture(at(0) as u8, at(1) as u8, at(2) as i32),
+            "confine" => link.confine(at(0) as u32, at(1) as u8),
+            "button" => {
+                link.send_button(at(0) as u8, true);
+                link.send_button(at(0) as u8, false);
+            }
+            "key" => {
+                // Held together, as HID usages in hex: "key e0 06" is Ctrl+C.
+                let keys: Vec<u16> = rest.split_whitespace().filter_map(|k| u16::from_str_radix(k, 16).ok()).collect();
+                keys.iter().for_each(|k| link.send_key(*k, true));
+                keys.iter().rev().for_each(|k| link.send_key(*k, false));
+            }
+            _ => println!("don't know how to {step:?}"),
+        }
+        println!("did: {step}");
+    }
+}
+
+/// A frame's payload (docs/protocol.md) as H.264 with start codes, at the end of `path`.
+fn save_frame(path: &std::path::Path, payload: &[u8]) {
+    use std::io::Write;
+    let mut out = Vec::new();
+    let mut unit = |bytes: &[u8]| {
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(bytes);
+    };
+    let be = |b: &[u8]| b.iter().fold(0usize, |n, v| n << 8 | *v as usize);
+    let (Some(&head), Some(&sets)) = (payload.first(), payload.get(1)) else { return };
+    let (size, mut rest) = ((head & 0x7F) as usize, &payload[2..]);
+    for _ in 0..sets {
+        let len = be(&rest[..2]);
+        unit(&rest[2..2 + len]);
+        rest = &rest[2 + len..];
+    }
+    while rest.len() > size {
+        let len = be(&rest[..size]);
+        unit(&rest[size..size + len]);
+        rest = &rest[size + len..];
+    }
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(path);
+    if let Err(err) = file.and_then(|mut f| f.write_all(&out)) {
+        println!("saving frames: {err}");
+    }
 }
 
 /// Stands in for screen capture + encoding: frames sized for the requested bitrate, with a

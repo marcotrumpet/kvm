@@ -9,12 +9,14 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use kvm_core::{EndpointId, Event, Link, Node, NodeEvent};
+use kvm_platform::cursor::CursorChange;
 use kvm_platform::screen::ScreenHost;
+use kvm_platform::sound::SystemSound;
 use kvm_platform::video::{ScreenParams, display_list_json};
 use kvm_platform::mic_feed::MicFeed;
 use kvm_platform::microphone::{self, Microphone};
 use kvm_platform::viewer::{self, ViewerEvent};
-use kvm_platform::{Delegate, Injector, Input, MenuEntry, capture, dialog, screen, ui, updater};
+use kvm_platform::{CursorSource, Delegate, Injector, Input, MenuEntry, capture, dialog, screen, ui, updater};
 use tokio::runtime::Handle;
 use tracing::{info, warn};
 
@@ -44,7 +46,7 @@ pub struct App {
     /// Sessions from paired remote controls, while there are any.
     remotes: Mutex<Option<Arc<Link>>>,
     /// This screen, shared with a viewer: the paired computer's (false) or a remote's (true).
-    screen: Mutex<Option<(ScreenHost, bool)>>,
+    screen: Mutex<Option<Share>>,
     /// This computer's microphone, going to the peer while controlling it (if wanted).
     microphone: Mutex<Option<Microphone>>,
     /// The controlling Mac's (or iPhone's) microphone, as this computer's "KVM Microphone"
@@ -58,6 +60,16 @@ pub struct App {
     mac_keys: Mutex<MacKeys>,
     /// Counts display changes, to tell the peers once they settle.
     display_changes: AtomicU32,
+}
+
+/// This screen, going to a viewer, with what goes along with the picture.
+struct Share {
+    host: ScreenHost,
+    /// To a remote control, rather than the paired computer.
+    remote: bool,
+    /// The pointer, for a viewer that draws it itself.
+    cursor: Option<CursorSource>,
+    sound: Option<SystemSound>,
 }
 
 /// What the peer holds, for [`App::replay_key`].
@@ -294,25 +306,48 @@ impl App {
                     warn!("the peer asked to view this screen: not supported here yet");
                     return true;
                 }
+                let mut current = self.screen.lock().unwrap();
+                if current.as_ref().is_some_and(|share| share.remote != remote) {
+                    *current = None; // stop another viewer's share first
+                }
+                // Asked again: from the start, so the viewer gets the pointer's look again.
+                if let Some(share) = current.as_mut() {
+                    share.cursor = None;
+                }
+                let cursor = if link.cursor_supported() { self.send_cursor(&link, p.display) } else { None };
+                let sound = match current.as_mut().and_then(|share| share.sound.take()) {
+                    _ if !p.audio => None,
+                    Some(sound) => Some(sound),
+                    None => self.send_sound(&link),
+                };
                 let params = ScreenParams {
                     max_width: p.max_width,
                     max_height: p.max_height,
                     fps: p.fps,
                     bitrate_kbps: p.bitrate_kbps,
                     display: p.display,
+                    fit_host: p.fit_host,
+                    text_size: p.text_size,
+                    draw_cursor: cursor.is_none(),
                 };
                 self.send_displays(Some(link.clone()));
-                let mut current = self.screen.lock().unwrap();
-                match current.as_ref() {
-                    Some((host, owner)) if *owner == remote => host.update(params),
-                    _ => {
+                match current.as_mut() {
+                    Some(share) => {
+                        share.host.update(params);
+                        share.cursor = cursor;
+                        share.sound = sound;
+                    }
+                    None => {
+                        let ready = {
+                            let link = link.clone();
+                            Box::new(move || link.video_can_send())
+                        };
                         let rt = self.rt.clone();
                         let sink = Box::new(move |payload: Vec<u8>, keyframe: bool| {
                             let _rt = rt.enter();
                             link.send_video_frame(payload, keyframe)
                         });
-                        *current = None; // stop another viewer's share first
-                        *current = Some((ScreenHost::start(params, sink), remote));
+                        *current = Some(Share { host: ScreenHost::start(params, sink, ready), remote, cursor, sound });
                         info!("sharing this screen");
                     }
                 }
@@ -321,22 +356,50 @@ impl App {
             }
             Event::VideoStopped => self.stop_screen(remote),
             Event::KeyframeRequested => {
-                if let Some((host, owner)) = self.screen.lock().unwrap().as_ref()
-                    && *owner == remote
+                if let Some(share) = self.screen.lock().unwrap().as_ref()
+                    && share.remote == remote
                 {
-                    host.request_keyframe();
+                    share.host.request_keyframe();
                 }
             }
             Event::VideoBitrate(kbps) => {
-                if let Some((host, owner)) = self.screen.lock().unwrap().as_ref()
-                    && *owner == remote
+                if let Some(share) = self.screen.lock().unwrap().as_ref()
+                    && share.remote == remote
                 {
-                    host.set_bitrate(*kbps);
+                    share.host.set_bitrate(*kbps);
                 }
             }
             _ => return false,
         }
         true
+    }
+
+    /// The pointer over `display`, for the viewer at the other end of `link` to draw.
+    fn send_cursor(&self, link: &Arc<Link>, display: u32) -> Option<CursorSource> {
+        let (link, rt) = (link.clone(), self.rt.clone());
+        CursorSource::start(display, Box::new(move |change| match change {
+            CursorChange::Position { x, y, visible, shape } => link.send_cursor(x, y, visible, shape),
+            CursorChange::Look(look) => {
+                let _rt = rt.enter();
+                link.send_cursor_image(kvm_core::protocol::CursorImage {
+                    shape: look.shape,
+                    hot_x: look.hot_x,
+                    hot_y: look.hot_y,
+                    width: look.width,
+                    height: look.height,
+                    display_width: look.display_width,
+                    display_height: look.display_height,
+                    png: look.png,
+                });
+                true
+            }
+        }))
+    }
+
+    /// What this computer plays, to the viewer at the other end of `link`.
+    fn send_sound(&self, link: &Arc<Link>) -> Option<SystemSound> {
+        let link = link.clone();
+        SystemSound::start(Arc::new(move |payload| link.send_audio(payload)))
     }
 
     // MARK: Viewing the peer's screen
@@ -408,7 +471,7 @@ impl App {
     fn stop_screen(&self, remote: bool) {
         let stopped = {
             let mut current = self.screen.lock().unwrap();
-            if current.as_ref().is_some_and(|(_, owner)| *owner == remote) { current.take() } else { None }
+            if current.as_ref().is_some_and(|share| share.remote == remote) { current.take() } else { None }
         };
         if stopped.is_some() {
             drop(stopped); // joins the capture thread, outside the lock

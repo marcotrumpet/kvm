@@ -26,6 +26,32 @@ impl Injector {
     pub fn lock_screen(&self) {}
 }
 
+/// Following the pointer for a viewer that draws it isn't done here: it is in the picture.
+pub struct CursorSource;
+
+impl CursorSource {
+    pub fn start(_display: u32, _sink: crate::cursor::CursorSink) -> Option<CursorSource> {
+        None
+    }
+}
+
+/// Sending this computer's sound isn't available here.
+pub mod sound {
+    use std::sync::Arc;
+
+    pub fn supported() -> bool {
+        false
+    }
+
+    pub struct SystemSound;
+
+    impl SystemSound {
+        pub fn start(_on_payload: Arc<dyn Fn(Vec<u8>) + Send + Sync>) -> Option<SystemSound> {
+            None
+        }
+    }
+}
+
 pub fn system_proxy() -> Option<String> {
     None
 }
@@ -36,6 +62,8 @@ pub mod screen {
     use crate::video::ScreenParams;
 
     pub type FrameSink = Box<dyn FnMut(Vec<u8>, bool) -> bool + Send>;
+
+    pub type ReadyCheck = Box<dyn Fn() -> bool + Send>;
 
     pub fn supported() -> bool {
         false
@@ -48,7 +76,7 @@ pub mod screen {
     pub struct ScreenHost;
 
     impl ScreenHost {
-        pub fn start(_params: ScreenParams, _sink: FrameSink) -> ScreenHost {
+        pub fn start(_params: ScreenParams, _sink: FrameSink, _ready: ReadyCheck) -> ScreenHost {
             ScreenHost
         }
         pub fn update(&self, _params: ScreenParams) {}

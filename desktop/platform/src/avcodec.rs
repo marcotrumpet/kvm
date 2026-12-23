@@ -25,24 +25,24 @@ const PADDING: usize = 64;
 
 /// The start of AVPacket.
 #[repr(C)]
-struct Packet {
+pub(crate) struct Packet {
     buf: *mut c_void,
     pts: i64,
     dts: i64,
-    data: *mut u8,
-    size: c_int,
+    pub data: *mut u8,
+    pub size: c_int,
 }
 
 /// The start of AVFrame.
 #[repr(C)]
-struct Frame {
-    data: [*mut u8; 8],
-    linesize: [c_int; 8],
+pub(crate) struct Frame {
+    pub data: [*mut u8; 8],
+    pub linesize: [c_int; 8],
     extended_data: *mut *mut u8,
-    width: c_int,
-    height: c_int,
+    pub width: c_int,
+    pub height: c_int,
     nb_samples: c_int,
-    format: c_int,
+    pub format: c_int,
 }
 
 /// The start of AVCodecParameters.
@@ -81,19 +81,21 @@ struct Api {
 /// libavcodec majors with their libavutil's, newest first.
 const VERSIONS: [(u32, u32); 5] = [(62, 60), (61, 59), (60, 58), (59, 57), (58, 56)];
 
-fn candidates() -> Vec<(String, String)> {
-    let mut list = Vec::new();
-    for (codec, util) in VERSIONS {
-        if cfg!(target_os = "macos") {
-            // Homebrew's, for the tests.
-            for dir in ["/opt/homebrew/lib", "/usr/local/lib"] {
-                list.push((format!("{dir}/libavcodec.{codec}.dylib"), format!("{dir}/libavutil.{util}.dylib")));
-            }
-        } else {
-            list.push((format!("libavcodec.so.{codec}"), format!("libavutil.so.{util}")));
-        }
+/// Where the libavcodec of a major version and its libavutil may be.
+pub(crate) fn library_names(major: u32) -> Vec<(String, String)> {
+    let Some(&(codec, util)) = VERSIONS.iter().find(|v| v.0 == major) else { return Vec::new() };
+    if cfg!(target_os = "macos") {
+        // Homebrew's, for the tests.
+        ["/opt/homebrew/lib", "/usr/local/lib"]
+            .map(|dir| (format!("{dir}/libavcodec.{codec}.dylib"), format!("{dir}/libavutil.{util}.dylib")))
+            .into()
+    } else {
+        vec![(format!("libavcodec.so.{codec}"), format!("libavutil.so.{util}"))]
     }
-    list
+}
+
+fn candidates() -> Vec<(String, String)> {
+    VERSIONS.iter().flat_map(|v| library_names(v.0)).collect()
 }
 
 fn api() -> Option<&'static Api> {

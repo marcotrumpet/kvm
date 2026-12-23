@@ -1,7 +1,8 @@
-//! Shares this screen (X11): GetImage captures a monitor (RandR) on a connection of its own,
-//! XFixes supplies the pointer to draw in, the picture is scaled to NV12 and encoded with
-//! OpenH264 ([`crate::h264`]), then packaged for the viewers. Unchanged pictures aren't
-//! encoded again. Same interface as the Windows host.
+//! Shares this screen (X11): a monitor (RandR) is copied through shared memory when Damage
+//! says something was drawn, on a connection of its own, with the pointer (XFixes) drawn in
+//! unless the viewer draws it; scaled to NV12, encoded with what the
+//! system has ([`crate::ff_encoder`]) or OpenH264 ([`crate::h264`]), then packaged for the viewers.
+//! Unchanged pictures aren't encoded again. Same interface as the Windows host.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,11 +10,17 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
+use x11rb::protocol::Event;
+use x11rb::protocol::damage::{ConnectionExt as _, ReportLevel};
+use x11rb::protocol::randr::{self, ConnectionExt as _};
+use x11rb::protocol::shm::ConnectionExt as _;
 use x11rb::protocol::xfixes::ConnectionExt as _;
 use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
 use x11rb::rust_connection::RustConnection;
 
+use super::layout::Layout;
 use super::monitors;
+use crate::ff_encoder::SystemEncoder;
 use crate::h264::SoftwareEncoder;
 use crate::video::{Display, H264Packager, ScreenParams, bgra_to_nv12, fit};
 
@@ -33,6 +40,15 @@ pub fn display(id: u32) -> Option<Display> {
 }
 
 pub type FrameSink = Box<dyn FnMut(Vec<u8>, bool) -> bool + Send>;
+/// Whether the link takes another frame now: if not, skipping it before it is encoded costs
+/// nothing.
+pub type ReadyCheck = Box<dyn Fn() -> bool + Send>;
+
+/// With nothing reported as drawn, the screen is still looked at this often: some full-screen
+/// programs draw past X.
+const LOOK_ANYWAY: Duration = Duration::from_millis(250);
+/// The most when the processor encodes: beyond it, that is what can't keep up.
+const SOFTWARE_KBPS: u32 = 20_000;
 
 struct Shared {
     params: Mutex<ScreenParams>,
@@ -47,7 +63,7 @@ pub struct ScreenHost {
 }
 
 impl ScreenHost {
-    pub fn start(params: ScreenParams, sink: FrameSink) -> ScreenHost {
+    pub fn start(params: ScreenParams, sink: FrameSink, ready: ReadyCheck) -> ScreenHost {
         let shared = Arc::new(Shared {
             params: Mutex::new(params),
             bitrate_kbps: AtomicU32::new(params.bitrate_kbps.min(8_000)),
@@ -57,7 +73,7 @@ impl ScreenHost {
         let worker = shared.clone();
         let thread = std::thread::Builder::new()
             .name("screen".into())
-            .spawn(move || run(worker, sink))
+            .spawn(move || run(worker, sink, ready))
             .expect("screen thread");
         ScreenHost { shared, thread: Some(thread) }
     }
@@ -85,64 +101,269 @@ impl Drop for ScreenHost {
     }
 }
 
-fn run(shared: Arc<Shared>, mut sink: FrameSink) {
+fn run(shared: Arc<Shared>, mut sink: FrameSink, ready: ReadyCheck) {
+    let mut layout = Layout::default(); // put back when this ends
     while !shared.stop.load(Ordering::Acquire) {
-        if let Err(err) = share(&shared, &mut sink) {
+        if let Err(err) = share(&shared, &mut sink, &ready, &mut layout) {
             tracing::warn!("screen sharing: {err}; retrying");
             std::thread::sleep(Duration::from_millis(500));
         }
     }
+    drop(layout);
     tracing::info!("screen sharing stopped");
 }
 
-fn share(shared: &Shared, sink: &mut FrameSink) -> anyhow::Result<()> {
+/// Where the time goes, for the log at debug level.
+#[derive(Default)]
+struct Times {
+    frames: u32,
+    spent: [Duration; 3],
+}
+
+impl Times {
+    fn add(&mut self, grab: Duration, convert: Duration, encode: Duration) {
+        self.frames += 1;
+        for (total, new) in self.spent.iter_mut().zip([grab, convert, encode]) {
+            *total += new;
+        }
+        if self.frames == 120 {
+            let [grab, convert, encode] = self.spent.map(|t| t / 120);
+            tracing::debug!("a frame takes {grab:.1?} to copy, {convert:.1?} to convert, {encode:.1?} to encode");
+            *self = Times::default();
+        }
+    }
+}
+
+enum Encoder {
+    System(SystemEncoder),
+    OpenH264(SoftwareEncoder),
+}
+
+impl Encoder {
+    /// The system's best, else our own.
+    fn new(width: u32, height: u32, fps: u32, kbps: u32) -> anyhow::Result<Encoder> {
+        if let Some(mut encoder) = SystemEncoder::new(width, height, fps, kbps) {
+            if encoder.software() {
+                encoder.set_bitrate(kbps.min(SOFTWARE_KBPS));
+            }
+            return Ok(Encoder::System(encoder));
+        }
+        Ok(Encoder::OpenH264(SoftwareEncoder::new(width, height, fps, kbps.min(SOFTWARE_KBPS))?))
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Encoder::System(e) => e.name(),
+            Encoder::OpenH264(_) => "OpenH264",
+        }
+    }
+
+    fn set_bitrate(&mut self, kbps: u32) {
+        match self {
+            Encoder::System(e) if e.software() => e.set_bitrate(kbps.min(SOFTWARE_KBPS)),
+            Encoder::System(e) => e.set_bitrate(kbps),
+            Encoder::OpenH264(e) => e.set_bitrate(kbps.min(SOFTWARE_KBPS)),
+        }
+    }
+
+    fn encode(&mut self, nv12: &[u8], keyframe: bool) -> anyhow::Result<Option<(Vec<u8>, bool)>> {
+        match self {
+            Encoder::System(e) => e.encode(nv12, keyframe),
+            Encoder::OpenH264(e) => Ok(Some(e.encode(nv12, keyframe)?)),
+        }
+    }
+}
+
+/// Copies a monitor's picture out of the X server, through shared memory when it can.
+struct Grabber<'a> {
+    conn: &'a RustConnection,
+    root: u32,
+    shown: Display,
+    shared: Option<SharedMemory>,
+    copied: Vec<u8>,
+}
+
+struct SharedMemory {
+    segment: u32,
+    address: *mut u8,
+    len: usize,
+}
+
+impl SharedMemory {
+    fn new(conn: &RustConnection, len: usize) -> anyhow::Result<SharedMemory> {
+        conn.shm_query_version()?.reply()?;
+        unsafe {
+            let id = libc::shmget(libc::IPC_PRIVATE, len, libc::IPC_CREAT | 0o600);
+            anyhow::ensure!(id >= 0, "no shared memory");
+            let address = libc::shmat(id, std::ptr::null(), 0);
+            let segment = conn.generate_id()?;
+            // Fails for a server on another machine.
+            let attached = conn.shm_attach(segment, id as u32, false).map_err(anyhow::Error::from).and_then(|c| Ok(c.check()?));
+            libc::shmctl(id, libc::IPC_RMID, std::ptr::null_mut()); // goes once both let go
+            anyhow::ensure!(address as isize != -1, "no shared memory");
+            let memory = SharedMemory { segment, address: address.cast(), len };
+            attached?; // dropping detaches
+            Ok(memory)
+        }
+    }
+}
+
+impl Drop for SharedMemory {
+    fn drop(&mut self) {
+        unsafe { libc::shmdt(self.address.cast()) };
+    }
+}
+
+impl<'a> Grabber<'a> {
+    fn new(conn: &'a RustConnection, root: u32, shown: Display) -> Grabber<'a> {
+        let len = (shown.width * shown.height * 4) as usize;
+        let shared = SharedMemory::new(conn, len)
+            .inspect_err(|err| tracing::info!("copying the screen without shared memory: {err}"))
+            .ok();
+        Grabber { conn, root, shown, shared, copied: Vec::new() }
+    }
+
+    /// The picture: 32 bits per pixel, BGRX on little-endian servers.
+    fn grab(&mut self) -> anyhow::Result<&mut [u8]> {
+        let d = &self.shown;
+        let (x, y, w, h) = (d.left as i16, d.top as i16, d.width as u16, d.height as u16);
+        let len = (d.width * d.height * 4) as usize;
+        if let Some(shm) = &self.shared {
+            let reply = self
+                .conn
+                .shm_get_image(self.root, x, y, w, h, !0, ImageFormat::Z_PIXMAP.into(), shm.segment, 0)?
+                .reply()?;
+            anyhow::ensure!(reply.size as usize == len && shm.len == len, "unexpected image format (depth {})", reply.depth);
+            // The server only writes to it while answering.
+            return Ok(unsafe { std::slice::from_raw_parts_mut(shm.address, len) });
+        }
+        let image = self.conn.get_image(ImageFormat::Z_PIXMAP, self.root, x, y, w, h, !0)?.reply()?;
+        anyhow::ensure!(image.data.len() == len, "unexpected image format (depth {})", image.depth);
+        self.copied = image.data;
+        Ok(&mut self.copied)
+    }
+}
+
+impl Drop for Grabber<'_> {
+    fn drop(&mut self) {
+        if let Some(shm) = &self.shared {
+            let _ = self.conn.shm_detach(shm.segment);
+            let _ = self.conn.flush();
+        }
+    }
+}
+
+fn share(shared: &Shared, sink: &mut FrameSink, ready: &ReadyCheck, layout: &mut Layout) -> anyhow::Result<()> {
     let params = *shared.params.lock().unwrap();
     let (conn, screen) = RustConnection::connect(None)?;
     let root = conn.setup().roots[screen].root;
-    let shown = monitors::list(&conn, screen)
-        .into_iter()
-        .find(|d| if params.display == 0 { d.main } else { d.id == params.display })
-        .ok_or_else(|| anyhow::anyhow!("no such display"))?;
+    layout.ensure(&conn, screen, &params);
+    let find = |conn: &RustConnection| {
+        let all = monitors::list(conn, screen);
+        all.iter()
+            .find(|d| params.display != 0 && d.id == params.display)
+            .or(all.iter().find(|d| d.main))
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no display"))
+    };
+    let shown = find(&conn)?;
     let has_cursor = conn.xfixes_query_version(4, 0).ok().and_then(|c| c.reply().ok()).is_some();
+    // Told when something is drawn, rather than comparing pictures all the time.
+    let damage = (|| -> anyhow::Result<u32> {
+        conn.damage_query_version(1, 1)?.reply()?;
+        let id = conn.generate_id()?;
+        conn.damage_create(id, root, ReportLevel::NON_EMPTY)?.check()?;
+        Ok(id)
+    })()
+    .ok();
+    conn.randr_select_input(root, randr::NotifyMask::SCREEN_CHANGE | randr::NotifyMask::CRTC_CHANGE)?;
+
     let (src_w, src_h) = (shown.width, shown.height);
     let (width, height) = fit(src_w, src_h, params.max_width, params.max_height);
     let fps = params.fps.clamp(1, 60) as u32;
     let mut kbps = shared.bitrate_kbps.load(Ordering::Acquire);
-    let mut encoder = SoftwareEncoder::new(width, height, fps, kbps)?;
-    tracing::info!("sharing {} ({src_w}x{src_h}) as {width}x{height} @ {fps} fps, {kbps} kbit/s", shown.name);
+    let mut encoder = Encoder::new(width, height, fps, kbps)?;
+    tracing::info!(
+        "sharing {} ({src_w}x{src_h}) as {width}x{height} @ {fps} fps, {kbps} kbit/s, {}",
+        shown.name,
+        encoder.name()
+    );
+    let mut grabber = Grabber::new(&conn, root, shown.clone());
     let mut packager = H264Packager::default();
     let (mut nv12, mut last) = (Vec::new(), Vec::new());
     let interval = Duration::from_secs(1) / fps;
+    let mut looked: Option<Instant> = None;
+    let mut drawn = true;
+    let mut pointer = None;
+    let mut times = Times::default();
     loop {
         let started = Instant::now();
         if shared.stop.load(Ordering::Acquire) || *shared.params.lock().unwrap() != params {
             return Ok(());
+        }
+        while let Some(event) = conn.poll_for_event()? {
+            match event {
+                Event::DamageNotify(_) => drawn = true,
+                Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) if find(&conn)? != shown => {
+                    return Ok(()); // start over with the new size or place
+                }
+                _ => {}
+            }
         }
         let wanted = shared.bitrate_kbps.load(Ordering::Acquire);
         if wanted != kbps {
             kbps = wanted;
             encoder.set_bitrate(kbps);
         }
-        let image = conn
-            .get_image(ImageFormat::Z_PIXMAP, root, shown.left as i16, shown.top as i16, src_w as u16, src_h as u16, !0)?
-            .reply()?;
-        let mut picture = image.data; // 32 bits per pixel, BGRX on little-endian servers
-        if picture.len() < (src_w * src_h * 4) as usize {
-            anyhow::bail!("unexpected image format (depth {})", image.depth);
+        let mut cursor = None;
+        if params.draw_cursor && has_cursor {
+            let p = conn.query_pointer(root)?.reply()?;
+            let image = conn.xfixes_get_cursor_image()?.reply()?;
+            let now = Some((p.root_x, p.root_y, image.cursor_serial));
+            drawn |= pointer != now;
+            pointer = now;
+            cursor = Some(image);
         }
-        if has_cursor && let Ok(cursor) = conn.xfixes_get_cursor_image()?.reply() {
-            draw_cursor(&mut picture, src_w, src_h, &shown, &cursor);
-        }
-        let keyframe = shared.keyframe.swap(false, Ordering::AcqRel);
-        if keyframe || picture != last {
-            bgra_to_nv12(&picture, src_w, src_h, src_w as usize * 4, width, height, &mut nv12);
-            let (annex_b, key) = encoder.encode(&nv12, keyframe)?;
-            if let Some(payload) = packager.package(&annex_b, key)
-                && !sink(payload, key)
-            {
-                shared.keyframe.store(true, Ordering::Release); // the viewer missed one
+        let look = drawn
+            || damage.is_none()
+            || shared.keyframe.load(Ordering::Acquire)
+            || looked.is_none_or(|t| t.elapsed() >= LOOK_ANYWAY);
+        if look && ready() {
+            if let Some(damage) = damage {
+                conn.damage_subtract(damage, x11rb::NONE, x11rb::NONE)?; // report the next change
             }
-            last = picture;
+            drawn = false;
+            looked = Some(started);
+            let picture = grabber.grab()?;
+            let grabbed = Instant::now();
+            if let Some(cursor) = &cursor {
+                draw_cursor(picture, src_w, src_h, &shown, cursor);
+            }
+            let keyframe = shared.keyframe.swap(false, Ordering::AcqRel);
+            if keyframe || picture != last.as_slice() {
+                bgra_to_nv12(picture, src_w, src_h, src_w as usize * 4, width, height, &mut nv12);
+                last.clear();
+                last.extend_from_slice(picture);
+                let converted = Instant::now();
+                let encoded = encoder.encode(&nv12, keyframe);
+                times.add(grabbed - started, converted - grabbed, converted.elapsed());
+                match encoded {
+                    Ok(Some((annex_b, key))) => {
+                        if let Some(payload) = packager.package(&annex_b, key)
+                            && !sink(payload, key)
+                        {
+                            shared.keyframe.store(true, Ordering::Release); // the viewer missed one
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        // The graphics card gave up (suspended, out of memory): do without.
+                        tracing::warn!("{} stopped working: {err}; using OpenH264", encoder.name());
+                        encoder = Encoder::OpenH264(SoftwareEncoder::new(width, height, fps, kbps.min(SOFTWARE_KBPS))?);
+                        shared.keyframe.store(true, Ordering::Release);
+                    }
+                }
+            }
         }
         if let Some(rest) = interval.checked_sub(started.elapsed()) {
             std::thread::sleep(rest);

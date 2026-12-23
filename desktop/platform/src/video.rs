@@ -12,6 +12,37 @@ pub struct ScreenParams {
     pub bitrate_kbps: u32,
     /// An id from the display list; 0 is the main display.
     pub display: u32,
+    /// Lay out the desktop for the viewer: 0 no, 1 its size and shape, 2 its shape, 3 an
+    /// extra screen of its size (docs/protocol.md, Displays). Only on Linux.
+    pub fit_host: u8,
+    /// 0 default, 1 smaller, 2 larger, 3 largest. Only on Linux.
+    pub text_size: u8,
+    /// Draw the pointer into the picture (the viewer doesn't draw it).
+    pub draw_cursor: bool,
+}
+
+/// The desktop size for a viewer of `max_w` x `max_h` pixels, from the main display's own
+/// size. Desktops here draw at one pixel per point as a rule, so the viewer's pixels, which
+/// may be tiny, only give the shape: the area is the display's own (or the viewer's, if it
+/// is asked for and smaller), which keeps things as big as they are.
+pub fn fitted_size(native: (u32, u32), fit_host: u8, max_w: u16, max_h: u16, text_size: u8) -> (u32, u32) {
+    let (nw, nh) = (native.0 as f64, native.1 as f64);
+    let (mw, mh) = (max_w.max(1) as f64, max_h.max(1) as f64);
+    let (w, h) = if fit_host == 0 {
+        (nw, nh)
+    } else {
+        let area = if fit_host == 2 { nw * nh } else { (nw * nh).min(mw * mh) };
+        ((area * mw / mh).sqrt(), (area * mh / mw).sqrt())
+    };
+    let text = match text_size {
+        1 => 0.8,
+        2 => 1.25,
+        3 => 1.5,
+        _ => 1.0,
+    };
+    // Multiples of 8: what display modes come in.
+    let round = |v: f64, least: f64| ((v / text).clamp(least, 8192.0) / 8.0).round() as u32 * 8;
+    (round(w, 480.0), round(h, 480.0))
 }
 
 /// One of this machine's displays, as the display list describes it.
@@ -581,6 +612,20 @@ mod tests {
         assert!(out[..4].iter().all(|&y| y == 235));
         assert!(out[4..8].iter().all(|&y| y == 16));
         assert!(out[8..].iter().all(|&c| (126..=130).contains(&c)), "{:?}", &out[8..]);
+    }
+
+    #[test]
+    fn desktops_take_the_viewers_shape() {
+        let native = (1920, 1080);
+        // An iPad's 4:3: the same area.
+        let (w, h) = fitted_size(native, 2, 2732, 2048, 0);
+        assert_eq!((w, h), (1664, 1248));
+        // A small window at its own size, a big one no bigger than the display's area.
+        assert_eq!(fitted_size(native, 1, 1280, 800, 0), (1280, 800));
+        assert_eq!(fitted_size(native, 1, 3840, 2160, 0), (1920, 1080));
+        // Bigger text: fewer pixels, same shape.
+        assert_eq!(fitted_size(native, 0, 100, 100, 3), (1280, 720));
+        assert_eq!(fitted_size(native, 0, 100, 100, 1), (2400, 1352));
     }
 
     #[test]

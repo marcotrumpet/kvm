@@ -73,6 +73,8 @@ pub fn display(id: u32) -> Option<Display> {
 
 /// Sends one packaged frame; false if the link refused it (the next one is then a keyframe).
 pub type FrameSink = Box<dyn FnMut(Vec<u8>, bool) -> bool + Send>;
+/// Whether the link takes another frame now (not asked here yet).
+pub type ReadyCheck = Box<dyn Fn() -> bool + Send>;
 
 struct Shared {
     params: Mutex<ScreenParams>,
@@ -88,7 +90,7 @@ pub struct ScreenHost {
 }
 
 impl ScreenHost {
-    pub fn start(params: ScreenParams, sink: FrameSink) -> ScreenHost {
+    pub fn start(params: ScreenParams, sink: FrameSink, _ready: ReadyCheck) -> ScreenHost {
         let shared = Arc::new(Shared {
             params: Mutex::new(params),
             bitrate_kbps: AtomicU32::new(params.bitrate_kbps.min(12_000)),

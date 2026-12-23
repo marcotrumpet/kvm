@@ -67,10 +67,31 @@ fn run() -> Result<()> {
     if updater::start(FEED_URL, UPDATE_PUBLIC_KEY, VERSION, quit_for_update) {
         tracing::info!("checking for updates");
     }
+    #[cfg(unix)]
+    runtime.spawn(quit_when_told());
     let result = ui::run(app.clone() as Arc<dyn kvm_platform::Delegate>, app.hotkey());
     app.shutdown();
     runtime.block_on(node.close());
     result
+}
+
+/// Logging out or `kill` ends the app like Quit does: the displays, the KVM Microphone and
+/// held keys are put back.
+#[cfg(unix)]
+async fn quit_when_told() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (Ok(mut term), Ok(mut int), Ok(mut hup)) =
+        (signal(SignalKind::terminate()), signal(SignalKind::interrupt()), signal(SignalKind::hangup()))
+    else {
+        return;
+    };
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+        _ = hup.recv() => {}
+    }
+    tracing::info!("told to quit");
+    ui::quit();
 }
 
 /// WinSparkle has an update ready to install: quit, so it can replace this executable.
