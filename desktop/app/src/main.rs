@@ -89,11 +89,11 @@ fn run() -> Result<()> {
         own_env.push("HTTPS_PROXY");
     }
 
-    kvm_core::set_download_dir(config::downloads_dir());
     kvm_core::set_clipboard_dir(config::clipboard_dir());
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let config_dir = config::config_dir();
+    kvm_core::set_download_dir(config::Config::load(&config_dir).received_dir());
     let node = runtime.block_on(Node::bind(&config_dir, config::computer_name()))?;
     tracing::info!("KVM {VERSION} started, id {}", node.id());
 

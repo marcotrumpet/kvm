@@ -602,6 +602,17 @@ pub mod dialog {
         let _ = Command::new("notify-send").args([title, &no_tags(text)]).spawn();
     }
 
+    /// None if cancelled.
+    pub fn choose_folder(title: &str) -> Option<std::path::PathBuf> {
+        let out = Command::new("zenity")
+            .args(["--file-selection", "--directory", "--title", title])
+            .output()
+            .or_else(|_| Command::new("kdialog").args(["--getexistingdirectory", "."]).output())
+            .ok()?;
+        let path = String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string();
+        (out.status.success() && !path.is_empty()).then(|| path.into())
+    }
+
     /// A file chooser, several files at once; empty if cancelled.
     pub fn choose_files(title: &str) -> Vec<std::path::PathBuf> {
         let out = Command::new("zenity")

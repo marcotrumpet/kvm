@@ -206,8 +206,6 @@ pub(crate) enum ClipboardIn {
 /// This screen locking so soon after the peer had it locked is that lock.
 const LOCK_ECHO: Duration = Duration::from_secs(10);
 
-/// Copied files above this aren't sent ahead (the Mac's default limit).
-const CLIPBOARD_FILE_LIMIT: u64 = 500 * 1024 * 1024;
 
 /// `Confine`'s edges: every one.
 const ALL_EDGES: u8 = 0x0F;
@@ -846,10 +844,23 @@ impl App {
     }
 
     /// Takes control of `peer`, from this computer or straight from another peer.
+    /// Whether there was a way to.
+    pub(crate) fn wake(&self, peer: &Peer) -> bool {
+        let address = self.config.lock().unwrap().peer(&peer.id.to_string()).and_then(|p| p.wake_address);
+        let sent = address.is_some_and(kvm_core::wake);
+        if sent {
+            info!("{} not connected: sent it a wake-on-LAN packet", peer.name());
+        }
+        sent
+    }
+
     fn control(&self, peer: &Arc<Peer>) {
         if !peer.link.is_connected() {
             peer.link.retry_now();
-            warn!("can't control {}: not connected", peer.name());
+            // Asleep, perhaps: it connects back once it is up.
+            if !self.config.lock().unwrap().wake_peer || !self.wake(peer) {
+                warn!("can't control {}: not connected", peer.name());
+            }
             return;
         }
         let previous = {
@@ -1075,6 +1086,16 @@ impl App {
                 Err(err) => warn!("{}'s displays: {err}", peer.name()),
             },
             Event::EdgeExit { edge, along, display } => self.left_past_edge(peer, edge, display, along),
+            Event::WakeAddress(mac) => {
+                let mut config = self.config.lock().unwrap();
+                let address = mac.try_into().ok();
+                if let Some(p) = config.peer_mut(&peer.id.to_string())
+                    && p.wake_address != address
+                {
+                    p.wake_address = address;
+                    config.save(&self.config_dir);
+                }
+            }
             Event::Audio(payload) if self.is_viewing(peer) => {
                 self.sound.lock().unwrap().get_or_insert_with(SoundPlayer::default).handle(&payload);
             }
@@ -1412,11 +1433,15 @@ impl App {
     /// Files copied here: sent ahead into the peer's clipboard cache (up to a limit), then
     /// announced, so pasting there finds them.
     fn share_copied_files(&self, link: &Link, files: Vec<PathBuf>) {
+        let limit = self.config.lock().unwrap().copied_files_limit;
+        if limit == 0 {
+            return;
+        }
         let names: Vec<String> =
             files.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
         let bytes: u64 = files.iter().map(|p| size_of(p)).sum();
         let _rt = self.rt.enter();
-        if bytes > CLIPBOARD_FILE_LIMIT {
+        if bytes > limit {
             info!("copied files not shared: {bytes} bytes is over the limit");
             link.send_clipboard(clipboard::encode_files_too_large(&names, bytes));
             return;

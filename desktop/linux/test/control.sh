@@ -29,12 +29,13 @@ json.dump(c, open(path, "w"))
 P
 "$kvm" & app=$!
 for n in one two; do
-    "$cli" --state $n --name $n run --peer "$host" --exit-after 700 5 \
+    "$cli" --state $n --name $n run --peer "$host" --exit-after 700 5 --wake-address 020000000009 \
         --displays '[{"id":5,"name":"A","width":1440,"height":900,"main":true,"frame":[0,0,1440,900]}]' > $n.out 2>&1 &
 done
 soon 'grep -q "connected to one" $log && grep -q "connected to two" $log'
 check "both connect" 'grep -q "connected to one" $log && grep -q "connected to two" $log'
 sleep 0.5
+check "how to wake them is kept" '[ "$(tr -d " \n" < $config | grep -o "\"wake_address\":\[2,0,0,0,0,9\]" | wc -l)" = 2 ]'
 
 got() { grep -c "$2" $1.out; }
 xdotool key ctrl+alt+k

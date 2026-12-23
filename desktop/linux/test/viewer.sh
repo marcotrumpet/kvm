@@ -19,9 +19,11 @@ id() { "$cli" --state "$1/kvm" --name x id 2>/dev/null | tail -1; }
 mkdir -p a/kvm b/kvm
 a=$(id a) b=$(id b)
 key='{"ctrl": true, "alt": true, "shift": false, "meta": false, "key": 14}'
-echo "{\"peers\": [{\"id\": \"$b\", \"name\": \"There\", \"hotkey\": $key}], \"lock_together\": false,
+echo "{\"peers\": [{\"id\": \"$b\", \"name\": \"There\", \"hotkey\": $key,
+    \"wake_address\": [2, 0, 0, 0, 0, 9]}], \"lock_together\": false,
     \"viewer\": {\"hover\": false, \"sound\": true, \"hevc\": true}}" > a/kvm/config.json
-echo "{\"peers\": [{\"id\": \"$a\", \"name\": \"Here\"}], \"lock_together\": false, \"show_indicator\": false}" > b/kvm/config.json
+echo "{\"peers\": [{\"id\": \"$a\", \"name\": \"Here\"}], \"lock_together\": false, \"show_indicator\": false,
+    \"download_dir\": \"/tmp/b/received\"}" > b/kvm/config.json
 XDG_CONFIG_HOME=/tmp/b XDG_DOWNLOAD_DIR=/tmp/b HOME=/tmp/b DISPLAY=:8 "$kvm" & apps=$!
 XDG_CONFIG_HOME=/tmp/a "$kvm" & apps="$apps $!"
 soon 'grep -q "connected to" a/kvm/kvm.log'
@@ -82,7 +84,7 @@ check "beside the picture" 'soon beside'
 # A file dropped on it, as a file manager does.
 echo "da qui" > "/tmp/a file.txt"
 here python3 /src/desktop/linux/test/drop.py "$window" "file:///tmp/a%20file.txt"
-check "a file dropped on it is sent" 'soon "grep -rq \"da qui\" b --include=\"a file.txt\""'
+check "a file dropped on it is sent" 'soon "grep -q \"da qui\" \"b/received/a file.txt\""'
 
 choose "Take Control When the Pointer Comes In"; sleep 0.5
 here xdotool mousemove $((X + WIDTH / 2)) 5; sleep 0.2
@@ -101,6 +103,24 @@ before=$(there xrandr | grep ' connected')
 choose "Resize the Other Desktop to Fit"
 check "the other desktop takes the window's size" 'soon "[ \"\$(there xrandr | grep \" connected\")\" != \"\$before\" ]"'
 choose "Close Its Screen"
+copy() { echo "$1" > "$1"; echo "file:///tmp/$1" | here xclip -selection clipboard -t text/uri-list; }
+copy one; check "copied files are sent" 'soon "grep -q \"sharing 1 copied\" a/kvm/kvm.log"'
+choose Off; sleep 0.3; copy two; sleep 1.5
+check "or not, when turned off" '[ "$(grep -c "sharing 1 copied" a/kvm/kvm.log)" = 1 ]'
+
 check "closed" 'soon "! here xdotool search --name \".s Screen$\""'
 check "and its own size back" 'soon "[ \"\$(there xrandr | grep \" connected\")\" = \"\$before\" ]"'
+
+# The other computer goes away: switching to it sends what would wake it.
+python3 - > woken <<'P' &
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("", 9)); s.settimeout(15)
+p = s.recv(200)
+print(p == b"\xff" * 6 + p[6:12] * 16, p[6:12].hex(":"))
+P
+kill "${apps% *}"
+soon 'grep -q "disconnected from" a/kvm/kvm.log'
+here xdotool key ctrl+alt+k
+check "a computer that is away is woken" 'soon "grep -q \"True 02:00:00:00:00:09\" woken"'
 finish

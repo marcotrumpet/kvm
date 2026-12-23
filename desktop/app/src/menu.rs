@@ -9,7 +9,7 @@ use kvm_platform::{Copied, Hotkey, MenuEntry, capture, dialog, microphone, ui, u
 use tracing::info;
 
 use crate::app::{App, ClipboardIn, Mode, Peer, PeerState, TAKE_BACK, TAKE_BACK_REMOTE, Viewer, open};
-use crate::config::{Config, Quality, shortcuts};
+use crate::config::{COPIED_FILES_LIMITS, Config, Quality, shortcuts};
 
 /// An entry that may not be possible now.
 fn item(id: String, label: String, enabled: bool) -> MenuEntry {
@@ -125,12 +125,29 @@ impl App {
         }
         menu.push(MenuEntry::Submenu { label: "iPhone and iPad".into(), children: remotes });
         menu.push(MenuEntry::Separator);
-        menu.push(MenuEntry::item("received", "Show Received Files"));
+        let mut received = vec![MenuEntry::item("received", "Show Received Files")];
+        if cfg!(target_os = "linux") {
+            received.push(MenuEntry::Separator);
+            received.push(MenuEntry::disabled(format!("Saved in {}", config.received_dir().display())));
+            received.push(MenuEntry::item("receive-in", "Save in Another Folder…"));
+            if config.download_dir.is_some() {
+                received.push(MenuEntry::item("receive-in-downloads", "Save in Downloads"));
+            }
+            menu.push(MenuEntry::Submenu { label: "Received Files".into(), children: received });
+        } else {
+            menu.append(&mut received);
+        }
         if self.sharing() {
             menu.push(MenuEntry::item("stop-sharing", "Stop Sharing This Screen"));
         }
         menu.push(MenuEntry::check("clipboard", "Share Clipboard", config.share_clipboard));
+        let limits = COPIED_FILES_LIMITS.iter().enumerate();
+        let limits = limits.map(|(n, (label, bytes))| {
+            MenuEntry::check(&format!("copied-files:{n}"), *label, config.copied_files_limit == *bytes)
+        });
+        menu.push(MenuEntry::Submenu { label: "Send Copied Files".into(), children: limits.collect() });
         menu.push(MenuEntry::check("swap", "Mac's Command Key Is Ctrl", config.swap_ctrl_cmd));
+        menu.push(MenuEntry::check("wake", "Wake a Computer When Switching to It", config.wake_peer));
         menu.push(MenuEntry::check("lock", "Lock All Screens Together", config.lock_together));
         if viewer::supported() && viewer::EXTRAS {
             menu.push(MenuEntry::Submenu { label: "Screen Viewer".into(), children: self.viewer_menu(&config) });
@@ -181,6 +198,15 @@ impl App {
         menu
     }
 
+    fn receive_in(&self, folder: Option<std::path::PathBuf>) {
+        let mut config = self.config.lock().unwrap();
+        config.download_dir = folder;
+        config.save(&self.config_dir);
+        kvm_core::set_download_dir(config.received_dir());
+        drop(config);
+        self.refresh();
+    }
+
     fn viewer_chosen(&self, what: &str, choice: &str) {
         if what == "full-screen" {
             return viewer::toggle_full_screen();
@@ -222,6 +248,9 @@ impl App {
                 });
                 menu.push(MenuEntry::Submenu { label: "Display".into(), children: children.collect() });
             }
+        }
+        if !connected && config.peer(&id.to_string()).is_some_and(|p| p.wake_address.is_some()) {
+            menu.push(MenuEntry::item(&format!("wake-up:{id}"), "Wake It Up"));
         }
         menu.push(item(format!("send-files:{id}"), "Send Files…".into(), connected));
         menu.push(MenuEntry::Separator);
@@ -272,11 +301,12 @@ impl App {
                     "The code works for 2 minutes.",
                 ]);
             }
-            "clipboard" | "swap" | "lock" | "view-only" | "microphone" | "indicator" | "auto-update" => {
+            "clipboard" | "swap" | "lock" | "wake" | "view-only" | "microphone" | "indicator" | "auto-update" => {
                 let mut config = self.config.lock().unwrap();
                 let setting = match id {
                     "clipboard" => &mut config.share_clipboard,
                     "swap" => &mut config.swap_ctrl_cmd,
+                    "wake" => &mut config.wake_peer,
                     "view-only" => &mut config.view_only,
                     "microphone" => &mut config.send_microphone,
                     "indicator" => &mut config.show_indicator,
@@ -292,7 +322,17 @@ impl App {
             }
             TAKE_BACK_REMOTE => self.take_back(Viewer::Remote),
             "update" => updater::check_now(),
-            "received" => open(&crate::config::downloads_dir()),
+            "received" => open(&self.config.lock().unwrap().received_dir()),
+            "receive-in-downloads" => self.receive_in(None),
+            #[cfg(target_os = "linux")]
+            "receive-in" => {
+                let Some(app) = self.me.upgrade() else { return };
+                std::thread::spawn(move || {
+                    if let Some(folder) = dialog::choose_folder("Save received files in") {
+                        app.receive_in(Some(folder));
+                    }
+                });
+            }
             "stop-sharing" => {
                 // Tells the viewer, which would otherwise wait for more.
                 if let Some(viewer) = self.shared_with() {
@@ -349,6 +389,14 @@ impl App {
                     return self.refresh();
                 }
                 let (id, choice) = id.split_once(':').unwrap_or((id, ""));
+                if what == "copied-files" {
+                    if let Some((_, bytes)) = id.parse().ok().and_then(|n: usize| COPIED_FILES_LIMITS.get(n)) {
+                        let mut config = self.config.lock().unwrap();
+                        config.copied_files_limit = *bytes;
+                        config.save(&self.config_dir);
+                    }
+                    return self.refresh();
+                }
                 if what == "viewer" {
                     return self.viewer_chosen(id, choice);
                 }
@@ -388,6 +436,9 @@ impl App {
                 drop(config);
                 self.update_hotkeys();
                 self.refresh();
+            }
+            "wake-up" => {
+                self.wake(peer);
             }
             "display" => {
                 if let Ok(display) = choice.parse() {

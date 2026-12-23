@@ -27,6 +27,12 @@ pub struct Config {
     /// The viewer only shows the peer's screen: clicking it doesn't take control.
     pub view_only: bool,
     pub viewer: ViewerConfig,
+    /// Wake a computer that can't be reached (Wake-on-LAN) when switching to it.
+    pub wake_peer: bool,
+    /// Copied files up to this many bytes in all are sent right away, to paste there. 0: none.
+    pub copied_files_limit: u64,
+    /// Where received files go (none: the Downloads folder).
+    pub download_dir: Option<PathBuf>,
     /// This computer's microphone goes to the Mac while controlling it ("KVM Microphone"
     /// there, for calls).
     pub send_microphone: bool,
@@ -36,6 +42,16 @@ pub struct Config {
     pub auto_update: bool,
     hotkey: HotkeyConfig,
 }
+
+/// Choices for [`Config::copied_files_limit`].
+pub const COPIED_FILES_LIMITS: [(&str, u64); 6] = [
+    ("Off", 0),
+    ("Up to 100 MB", 100 << 20),
+    ("Up to 500 MB", 500 << 20),
+    ("Up to 1 GB", 1 << 30),
+    ("Up to 5 GB", 5 << 30),
+    ("No Limit", u64::MAX),
+];
 
 /// How another computer's screen is shown here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +126,8 @@ pub struct PeerConfig {
     pub edge: Option<String>,
     /// Where along that side its desktop starts, in pixels (none: centered). Only here.
     pub edge_offset: Option<i32>,
+    /// Its network card's address, as it last told, to wake it.
+    pub wake_address: Option<[u8; 6]>,
 }
 
 impl Default for Config {
@@ -124,6 +142,9 @@ impl Default for Config {
             lock_together: true,
             view_only: false,
             viewer: ViewerConfig::default(),
+            wake_peer: true,
+            copied_files_limit: 500 << 20,
+            download_dir: None,
             send_microphone: false,
             show_indicator: true,
             auto_update: true,
@@ -220,6 +241,12 @@ impl Config {
         if let Err(err) = result {
             tracing::warn!("saving settings: {err}");
         }
+    }
+}
+
+impl Config {
+    pub fn received_dir(&self) -> PathBuf {
+        self.download_dir.clone().unwrap_or_else(downloads_dir)
     }
 }
 

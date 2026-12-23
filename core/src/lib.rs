@@ -8,9 +8,11 @@ pub mod node;
 pub mod protocol;
 pub mod session;
 pub mod video;
+mod wake;
 
 pub use iroh::EndpointId;
 pub use node::{Link, Node, NodeEvent};
 pub use session::{Event, Session};
 pub use files::{set_clipboard_dir, set_download_dir};
 pub use video::VideoParams;
+pub use wake::wake;

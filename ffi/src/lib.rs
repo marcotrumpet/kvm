@@ -840,25 +840,7 @@ pub unsafe extern "C" fn kvm_wake(mac: *const u8) -> bool {
         return false;
     }
     let mac = unsafe { std::slice::from_raw_parts(mac, 6) };
-    let mut packet = vec![0xFF; 6];
-    for _ in 0..16 {
-        packet.extend_from_slice(mac);
-    }
-    let send = || -> std::io::Result<()> {
-        let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
-        socket.set_broadcast(true)?;
-        for port in [9, 7] {
-            socket.send_to(&packet, ("255.255.255.255", port))?;
-        }
-        Ok(())
-    };
-    match send() {
-        Ok(()) => true,
-        Err(err) => {
-            tracing::warn!("sending wake-on-LAN packet: {err}");
-            false
-        }
-    }
+    kvm_core::wake(mac.try_into().unwrap())
 }
 
 #[unsafe(no_mangle)]

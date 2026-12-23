@@ -88,6 +88,9 @@ enum Command {
         /// Say this is where the displays are, as the JSON list in docs/protocol.md.
         #[arg(long)]
         displays: Option<String>,
+        /// Say this is how to wake this computer: a MAC address in hex, without colons.
+        #[arg(long)]
+        wake_address: Option<String>,
         /// When the peer moves its pointer across to here, send it back after this many
         /// milliseconds, from the middle of the side of this display.
         #[arg(long, num_args = 2, value_names = ["MS", "DISPLAY"])]
@@ -143,10 +146,10 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|_| "kvm-cli".into())
     });
     let node = Node::bind(&state, host).await?;
-    let (peer, synthetic, bench, view, asked, save, script, send, clip, clip_files, displays, exit_after) = match cli.command {
+    let (peer, synthetic, bench, view, asked, save, script, send, clip, clip_files, displays, wake_address, exit_after) = match cli.command {
         Command::Run {
             peer, synthetic, bench, view, size, fit, text_size, display, audio, cursor, save, script, kbps, send, clip, clip_files,
-            displays, exit_after, downloads,
+            displays, wake_address, exit_after, downloads,
         } => {
             if let Some(dir) = downloads {
                 kvm_core::set_clipboard_dir(dir.join("clipboard"));
@@ -164,7 +167,7 @@ async fn main() -> Result<()> {
                 audio,
                 text_size,
             };
-            (peer, synthetic, bench, view, asked, save, script, send, clip, clip_files, displays, exit_after)
+            (peer, synthetic, bench, view, asked, save, script, send, clip, clip_files, displays, wake_address, exit_after)
         }
         Command::Id => {
             println!("{}", node.id());
@@ -250,6 +253,9 @@ async fn main() -> Result<()> {
                         started_jobs = true;
                         if let Some(list) = displays.clone() {
                             link.send_display_list(list.into_bytes());
+                        }
+                        if let Some(mac) = wake_address.as_ref().and_then(|m| u64::from_str_radix(m, 16).ok()) {
+                            link.send_wake_address(mac.to_be_bytes()[2..].to_vec());
                         }
                         if let Some(text) = clip.clone() {
                             // One entry: see docs/protocol.md, Clipboard.
