@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use super::capture;
-use crate::{Delegate, Hotkey, MenuEntry};
+use crate::{Delegate, MenuEntry};
 
 static PENDING: Mutex<Pending> = Mutex::new(Pending { menu: None, tooltip: None });
 static UI_THREAD: AtomicU32 = AtomicU32::new(0);
@@ -117,9 +117,8 @@ pub fn quit() {
 }
 
 /// Runs the UI on this thread (the main one) until [`quit`].
-pub fn run(delegate: Arc<dyn Delegate>, hotkey: Hotkey) -> anyhow::Result<()> {
+pub fn run(delegate: Arc<dyn Delegate>) -> anyhow::Result<()> {
     UI_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
-    capture::set_hotkey(hotkey);
     let _hooks = capture::install(delegate.clone())?; // before the hider, which reports to the delegate
     create_cursor_hider();
     let tray = TrayIconBuilder::new()

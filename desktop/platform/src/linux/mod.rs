@@ -47,7 +47,8 @@ struct X {
 static X: OnceLock<X> = OnceLock::new();
 static REMOTE: AtomicBool = AtomicBool::new(false);
 static QUIT: AtomicBool = AtomicBool::new(false);
-static HOTKEY: Mutex<Hotkey> = Mutex::new(Hotkey::DEFAULT);
+/// The switching shortcuts, each with the id [`Delegate::hotkey`] gets.
+static HOTKEYS: Mutex<Vec<(Hotkey, String)>> = Mutex::new(Vec::new());
 
 fn x() -> Option<&'static X> {
     if let Some(x) = X.get() {
@@ -98,8 +99,32 @@ const RELEVANT: u16 = 1 | 4 | 8 | 64; // Shift, Control, Mod1 (Alt), Mod4 (Super
 pub mod capture {
     use super::*;
 
-    pub fn set_hotkey(hotkey: Hotkey) {
-        *HOTKEY.lock().unwrap() = hotkey;
+    /// The switching shortcuts, each with the id [`Delegate::hotkey`] gets.
+    pub fn set_hotkeys(hotkeys: Vec<(Hotkey, String)>) {
+        let before = std::mem::replace(&mut *HOTKEYS.lock().unwrap(), hotkeys.clone());
+        let Some(x) = x() else { return };
+        let keys = |list: &[(Hotkey, String)]| list.iter().map(|(h, _)| *h).collect::<Vec<_>>();
+        let (old, new) = (keys(&before), keys(&hotkeys));
+        for h in old.iter().filter(|h| !new.contains(h)) {
+            grab_hotkey(x, h, false);
+        }
+        for h in new.iter().filter(|h| !old.contains(h)) {
+            grab_hotkey(x, h, true);
+        }
+        let _ = x.conn.flush();
+    }
+
+    /// A passive grab of a shortcut (or its end), also with Caps Lock and Num Lock on.
+    fn grab_hotkey(x: &X, hotkey: &Hotkey, on: bool) {
+        let Some(code) = keymap::evdev(hotkey.hid) else { return };
+        let mask = hotkey_mask(hotkey);
+        for extra in [0u16, 2, 16, 18] {
+            let modifiers = ModMask::from(mask | extra);
+            let _ = match on {
+                true => x.conn.grab_key(true, x.root, modifiers, code + 8, GrabMode::ASYNC, GrabMode::ASYNC),
+                false => x.conn.ungrab_key(code + 8, x.root, modifiers),
+            };
+        }
     }
 
     /// Grabs keyboard and pointer for the peer (or lets go). The pointer is parked in the
@@ -192,7 +217,11 @@ pub mod ui {
         match entry {
             MenuEntry::Item { id, label, enabled, checked } => {
                 let id = id.clone();
-                let label = label.split('\t').next().unwrap_or_default().to_string();
+                // A shortcut follows a tab.
+                let label = match label.split_once('\t') {
+                    Some((label, shortcut)) => format!("{label} ({shortcut})"),
+                    None => label.clone(),
+                };
                 let activate = Box::new(move |t: &mut Tray| t.delegate.menu(&id));
                 match checked {
                     Some(checked) => {
@@ -238,11 +267,9 @@ pub mod ui {
     }
 
     /// Runs the X event loop on this thread until [`quit`].
-    pub fn run(delegate: Arc<dyn Delegate>, hotkey: Hotkey) -> anyhow::Result<()> {
+    pub fn run(delegate: Arc<dyn Delegate>) -> anyhow::Result<()> {
         let x = x().ok_or_else(|| anyhow::anyhow!("no X11 display (Wayland sessions aren't supported yet)"))?;
         layout::restore_leftover();
-        capture::set_hotkey(hotkey);
-        grab_hotkey(x, &hotkey);
         let _ = x.conn.randr_select_input(x.root, randr::NotifyMask::SCREEN_CHANGE | randr::NotifyMask::CRTC_CHANGE);
         let _ = x.conn.flush();
         let tray = Tray { delegate: delegate.clone(), menu: MENU.lock().unwrap().clone(), tooltip: "KVM".into() };
@@ -276,30 +303,32 @@ pub mod ui {
         Ok(())
     }
 
-    /// A passive grab of the shortcut, also with Caps Lock and Num Lock on.
-    fn grab_hotkey(x: &X, hotkey: &Hotkey) {
-        let Some(code) = keymap::evdev(hotkey.hid) else { return };
-        let mask = hotkey_mask(hotkey);
-        for extra in [0u16, 2, 16, 18] {
-            let modifiers = ModMask::from(mask | extra);
-            let _ = x.conn.grab_key(true, x.root, modifiers, code + 8, GrabMode::ASYNC, GrabMode::ASYNC);
-        }
-        let _ = x.conn.flush();
-    }
+    /// The key that last came up, and when: a held key repeats as a release and a press at
+    /// the same moment.
+    static RELEASED: Mutex<(u8, u32)> = Mutex::new((0, 0));
 
     fn handle(x: &X, delegate: &Arc<dyn Delegate>, event: Event) {
         let remote = capture::is_remote();
-        let hotkey = *HOTKEY.lock().unwrap();
         let send = |input: Input| delegate.input(input);
         match event {
             Event::KeyPress(e) | Event::KeyRelease(e) => {
                 let down = matches!(event, Event::KeyPress(_));
                 let code = e.detail.wrapping_sub(8);
                 let hid = keymap::hid(code);
-                let is_hotkey = hid == Some(hotkey.hid) && (u16::from(e.state) & RELEVANT) == hotkey_mask(&hotkey);
-                if is_hotkey {
-                    if down {
-                        delegate.hotkey();
+                let repeated = down && *RELEASED.lock().unwrap() == (e.detail, e.time);
+                if !down {
+                    *RELEASED.lock().unwrap() = (e.detail, e.time);
+                }
+                let held = u16::from(e.state) & RELEVANT;
+                let pressed = HOTKEYS
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(h, _)| hid == Some(h.hid) && held == hotkey_mask(h))
+                    .map(|(_, id)| id.clone());
+                if let Some(id) = pressed {
+                    if down && !repeated {
+                        delegate.hotkey(&id);
                     }
                     return;
                 }

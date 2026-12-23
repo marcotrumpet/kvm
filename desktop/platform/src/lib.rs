@@ -81,8 +81,9 @@ impl MenuEntry {
 pub trait Delegate: Send + Sync + 'static {
     /// Captured input, while [`capture::set_remote`] is on.
     fn input(&self, input: Input);
-    /// The switching shortcut was pressed (it never reaches either machine).
-    fn hotkey(&self);
+    /// A switching shortcut was pressed (it never reaches either machine): the one set with
+    /// this id ([`capture::set_hotkeys`]).
+    fn hotkey(&self, id: &str);
     fn menu(&self, id: &str);
     /// The user locked this computer's screen.
     fn screen_locked(&self) {}

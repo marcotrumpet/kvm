@@ -1,5 +1,5 @@
 //! KVM for Windows and Linux (X11): a tray app that shares mouse, keyboard and
-//! clipboard with a paired Mac. The core runs on a tokio runtime; the main thread runs the
+//! clipboard with the paired computers. The core runs on a tokio runtime; the main thread runs the
 //! OS's UI loop and input hooks (kvm-platform).
 
 #![cfg_attr(windows, windows_subsystem = "windows")] // no console window
@@ -7,6 +7,7 @@
 mod app;
 mod clipboard;
 mod config;
+mod menu;
 
 use std::sync::{Arc, Mutex};
 
@@ -110,7 +111,7 @@ fn run() -> Result<()> {
     }
     #[cfg(unix)]
     runtime.spawn(quit_when_told());
-    let result = ui::run(app.clone() as Arc<dyn kvm_platform::Delegate>, app.hotkey());
+    let result = ui::run(app.clone() as Arc<dyn kvm_platform::Delegate>);
     app.shutdown();
     runtime.block_on(node.close());
     #[cfg(target_os = "linux")]

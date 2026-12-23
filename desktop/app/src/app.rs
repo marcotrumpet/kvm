@@ -1,6 +1,7 @@
-//! The app: the link to the paired computer, switching control, replaying the peer's input,
-//! clipboard sharing, pairing and the tray menu. Mirrors the Mac app's Controller, and its
-//! RemoteHost for iPhones and iPads, which control this computer on a link of their own.
+//! The app: the links to the paired computers, switching control between them, replaying
+//! their input, clipboard sharing and pairing (the tray menu is in [`crate::menu`]). Mirrors
+//! the Mac app's Controller, and its RemoteHost for iPhones and iPads, which control this
+//! computer on a link of their own.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -14,10 +15,10 @@ use kvm_platform::screen::ScreenHost;
 use kvm_platform::sound::SystemSound;
 use kvm_platform::video::{ScreenParams, display_list_json};
 use kvm_platform::mic_feed::MicFeed;
-use kvm_platform::microphone::{self, Microphone};
+use kvm_platform::microphone::Microphone;
 use kvm_platform::viewer::{self, ViewerEvent};
 use kvm_platform::{
-    Copied, CursorSource, Delegate, Injector, Input, MenuEntry, capture, dialog, indicator, presence, screen, ui, updater,
+    Copied, CursorSource, Delegate, Injector, Input, capture, dialog, indicator, presence, screen, ui, updater,
 };
 use tokio::runtime::Handle;
 use tracing::{info, warn};
@@ -29,37 +30,91 @@ use crate::config::Config;
 const PAIRING_WINDOW: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
+pub(crate) enum Mode {
     Local,
-    /// This machine's input goes to the peer.
-    Controlling,
-    /// The peer's input is replayed here.
-    Controlled,
+    /// This machine's input goes to that peer.
+    Controlling(EndpointId),
+    /// That peer's input is replayed here.
+    Controlled(EndpointId),
+}
+
+/// A paired computer, and the link to it.
+pub(crate) struct Peer {
+    pub id: EndpointId,
+    pub link: Link,
+    state: Mutex<PeerState>,
+}
+
+/// How a paired computer is doing.
+#[derive(Clone)]
+pub(crate) struct PeerState {
+    pub name: String,
+    pub connected: bool,
+    pub stalled: bool,
+    pub latency_ms: Option<f64>,
+}
+
+impl Peer {
+    pub fn state(&self) -> PeerState {
+        self.state.lock().unwrap().clone()
+    }
+
+    fn name(&self) -> String {
+        self.state().name
+    }
+
+    fn set(&self, change: impl FnOnce(&mut PeerState)) {
+        change(&mut self.state.lock().unwrap())
+    }
+}
+
+/// Where a session comes from: a paired computer, or a remote control (iPhone, iPad).
+#[derive(Clone)]
+enum Source {
+    Peer(Arc<Peer>),
+    Remote,
+}
+
+/// Who this screen goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Viewer {
+    Peer(EndpointId),
+    Remote,
+}
+
+impl Source {
+    fn viewer(&self) -> Viewer {
+        match self {
+            Source::Peer(peer) => Viewer::Peer(peer.id),
+            Source::Remote => Viewer::Remote,
+        }
+    }
 }
 
 pub struct App {
     /// Itself, for callbacks that only get `&self` but start background work.
-    me: Weak<App>,
-    rt: Handle,
-    node: Node,
-    config_dir: PathBuf,
-    config: Mutex<Config>,
-    link: Mutex<Option<Arc<Link>>>,
+    pub(crate) me: Weak<App>,
+    pub(crate) rt: Handle,
+    pub(crate) node: Node,
+    pub(crate) config_dir: PathBuf,
+    pub(crate) config: Mutex<Config>,
+    /// The paired computers, in the order they were paired.
+    peers: Mutex<Vec<Arc<Peer>>>,
     /// Sessions from paired remote controls, while there are any.
     remotes: Mutex<Option<Arc<Link>>>,
-    /// This screen, shared with a viewer: the paired computer's (false) or a remote's (true).
+    /// This screen, shared with a viewer: one at a time.
     screen: Mutex<Option<Share>>,
     /// This computer's microphone, going to the peer while controlling it (if wanted).
     microphone: Mutex<Option<Microphone>>,
     /// The controlling Mac's (or iPhone's) microphone, as this computer's "KVM Microphone"
     /// (Linux, with FFmpeg and pactl).
     mic_feed: Mutex<Option<MicFeed>>,
-    state: Mutex<State>,
+    pub(crate) state: Mutex<State>,
     injector: Injector,
     /// When the peer last had this screen locked: that isn't passed back.
     locked_by_peer: Mutex<Option<Instant>>,
     /// What was received from the peer, to set on the clipboard thread.
-    clipboard_in: std::sync::mpsc::Sender<ClipboardIn>,
+    pub(crate) clipboard_in: std::sync::mpsc::Sender<ClipboardIn>,
     clipboard_rx: Mutex<Option<std::sync::mpsc::Receiver<ClipboardIn>>>,
     mac_keys: Mutex<MacKeys>,
     /// Counts display changes, to tell the peers once they settle.
@@ -68,11 +123,28 @@ pub struct App {
     last_transfer: Mutex<Option<Instant>>,
 }
 
+/// The link a viewer of this screen is at the other end of.
+#[derive(Clone)]
+enum ViewerLink {
+    Peer(Arc<Peer>),
+    Remote(Arc<Link>),
+}
+
+impl std::ops::Deref for ViewerLink {
+    type Target = Link;
+
+    fn deref(&self) -> &Link {
+        match self {
+            ViewerLink::Peer(peer) => &peer.link,
+            ViewerLink::Remote(link) => link,
+        }
+    }
+}
+
 /// This screen, going to a viewer, with what goes along with the picture.
 struct Share {
     host: ScreenHost,
-    /// To a remote control, rather than the paired computer.
-    remote: bool,
+    to: Viewer,
     /// The pointer, for a viewer that draws it itself.
     cursor: Option<CursorSource>,
     sound: Option<SystemSound>,
@@ -88,7 +160,7 @@ struct MacKeys {
 }
 
 /// For the clipboard thread.
-enum ClipboardIn {
+pub(crate) enum ClipboardIn {
     /// Not files.
     Contents(Copied),
     /// Files copied on the peer, coming into the clipboard cache as `transfer`.
@@ -104,23 +176,21 @@ const LOCK_ECHO: Duration = Duration::from_secs(10);
 const CLIPBOARD_FILE_LIMIT: u64 = 500 * 1024 * 1024;
 
 /// Menu entries, and the panel's button.
-const TAKE_BACK: &str = "take-back";
-const TAKE_BACK_REMOTE: &str = "take-back-remote";
+pub(crate) const TAKE_BACK: &str = "take-back:"; // and the peer's id
+pub(crate) const TAKE_BACK_REMOTE: &str = "take-back-remote";
 
-struct State {
-    mode: Mode,
-    connected: bool,
-    stalled: bool,
-    peer_name: Option<String>,
-    latency_ms: Option<f64>,
+pub(crate) struct State {
+    pub mode: Mode,
     /// KVM machines seen on this network.
-    discovered: BTreeMap<EndpointId, String>,
-    pairing_until: Option<Instant>,
+    pub discovered: BTreeMap<EndpointId, String>,
+    pub pairing_until: Option<Instant>,
     /// Pairing requested by us and waiting for the other machine's answer.
-    asking: Option<EndpointId>,
+    pub asking: Option<EndpointId>,
     /// A remote control (named) is controlling this computer.
-    remote_controlling: Option<String>,
-    /// The picture size last asked of the peer for the viewer.
+    pub remote_controlling: Option<String>,
+    /// The peer whose screen is shown in the viewer.
+    pub viewing: Option<EndpointId>,
+    /// The picture size last asked of it.
     viewer_size: Option<(u32, u32)>,
 }
 
@@ -135,18 +205,15 @@ impl App {
             config_dir,
             state: Mutex::new(State {
                 mode: Mode::Local,
-                connected: false,
-                stalled: false,
-                peer_name: config.peer_name.clone(),
-                latency_ms: None,
                 discovered: BTreeMap::new(),
                 pairing_until: None,
                 asking: None,
                 remote_controlling: None,
+                viewing: None,
                 viewer_size: None,
             }),
             config: Mutex::new(config),
-            link: Mutex::new(None),
+            peers: Mutex::default(),
             remotes: Mutex::new(None),
             screen: Mutex::new(None),
             microphone: Mutex::new(None),
@@ -161,15 +228,22 @@ impl App {
         })
     }
 
-    pub fn hotkey(&self) -> kvm_platform::Hotkey {
-        self.config.lock().unwrap().hotkey.into()
+    /// Tells the input capture the paired computers' shortcuts.
+    pub(crate) fn update_hotkeys(&self) {
+        let config = self.config.lock().unwrap();
+        capture::set_hotkeys(config.peers.iter().filter_map(|p| Some((p.hotkey?.into(), p.id.clone()))).collect());
     }
 
-    /// Connects to the paired computer and starts the background work.
+    /// Connects to the paired computers and starts the background work.
     pub fn start(self: &Arc<Self>) {
-        if let Some(peer) = self.peer_id() {
-            self.connect(peer);
+        let paired = self.config.lock().unwrap().peers.clone();
+        for peer in paired {
+            match peer.id.parse() {
+                Ok(id) => self.connect(id, peer.name.unwrap_or_else(|| "The other computer".into())),
+                Err(_) => warn!("not a computer's id: {}", peer.id),
+            }
         }
+        self.update_hotkeys();
         self.listen_remotes();
         let app = self.clone();
         if let Some(mut events) = self.node.events() {
@@ -195,26 +269,40 @@ impl App {
         self.refresh();
     }
 
-    fn peer_id(&self) -> Option<EndpointId> {
-        self.config.lock().unwrap().peer_id.as_deref().and_then(|s| s.parse().ok())
+    pub(crate) fn peers(&self) -> Vec<Arc<Peer>> {
+        self.peers.lock().unwrap().clone()
     }
 
-    fn connect(self: &Arc<Self>, peer: EndpointId) {
+    pub(crate) fn peer(&self, id: EndpointId) -> Option<Arc<Peer>> {
+        self.peers.lock().unwrap().iter().find(|p| p.id == id).cloned()
+    }
+
+    /// The peer a menu entry or shortcut names.
+    pub(crate) fn peer_named(&self, id: &str) -> Option<Arc<Peer>> {
+        self.peer(id.parse().ok()?)
+    }
+
+    fn connect(self: &Arc<Self>, id: EndpointId, name: String) {
+        if self.peer(id).is_some() {
+            return;
+        }
         let _rt = self.rt.enter();
-        let (link, mut events) = self.node.link(peer);
-        let link = Arc::new(link);
-        *self.link.lock().unwrap() = Some(link);
-        let app = self.clone();
+        let (link, mut events) = self.node.link(id);
+        let state = Mutex::new(PeerState { name, connected: false, stalled: false, latency_ms: None });
+        let peer = Arc::new(Peer { id, link, state });
+        self.peers.lock().unwrap().push(peer.clone());
+        let (app, peer) = (self.clone(), Arc::downgrade(&peer));
         self.rt.spawn(async move {
             while let Some(event) = events.recv().await {
-                app.event(event);
+                let Some(peer) = peer.upgrade() else { return }; // unpaired
+                app.event(&peer, event);
             }
         });
-        info!("linking with {peer}");
+        info!("linking with {id}");
     }
 
     /// Accepts the paired remote controls (replacing the previous listener), or stops.
-    fn listen_remotes(self: &Arc<Self>) {
+    pub(crate) fn listen_remotes(self: &Arc<Self>) {
         let allowed: std::collections::HashSet<EndpointId> =
             self.config.lock().unwrap().remotes.keys().filter_map(|id| id.parse().ok()).collect();
         if allowed.is_empty() {
@@ -244,16 +332,17 @@ impl App {
     /// A remote control's session: it only ever controls this computer.
     fn remote_event(&self, event: Event) {
         self.note_transfer(&event);
-        if self.screen_event(&event, true) {
+        if self.screen_event(&event, &Source::Remote) {
             return;
         }
         let controlling = || self.state.lock().unwrap().remote_controlling.is_some();
         match event {
             Event::Connected { peer, name } => {
                 info!("remote control {name} connected");
-                let link = self.remotes.lock().unwrap().clone();
-                self.send_wake_address(&link);
-                self.send_displays(link);
+                if let Some(link) = self.remotes.lock().unwrap().clone() {
+                    self.send_wake_address(&link);
+                    self.send_displays(&link);
+                }
                 let mut config = self.config.lock().unwrap();
                 let id = peer.to_string();
                 if config.remotes.get(&id).is_some_and(|n| *n != name) && !name.is_empty() {
@@ -274,7 +363,7 @@ impl App {
             Event::Left => self.release_remote(),
             Event::Stalled | Event::Disconnected { .. } | Event::TakenBack => {
                 self.release_remote();
-                self.stop_screen(true);
+                self.stop_screen(Viewer::Remote);
             }
             Event::Move { dx, dy } if controlling() => {
                 if let Some(exit) = self.injector.motion(dx, dy)
@@ -309,26 +398,35 @@ impl App {
         peer.and_then(|id| config.remotes.get(&id).cloned()).unwrap_or_else(|| "A remote control".into())
     }
 
-    fn link(&self) -> Option<Arc<Link>> {
-        self.link.lock().unwrap().clone()
-    }
-
     // MARK: Sharing this screen
 
-    /// A viewer's request on the paired computer's link (`remote` false) or a remote
-    /// control's. Returns false for events that aren't about the screen.
-    fn screen_event(&self, event: &Event, remote: bool) -> bool {
+    /// A viewer's request on a paired computer's link or a remote control's. Returns false
+    /// for events that aren't about the screen.
+    fn screen_event(&self, event: &Event, from: &Source) -> bool {
+        let viewer = from.viewer();
         match event {
             Event::VideoRequested(p) => {
-                let link = if remote { self.remotes.lock().unwrap().clone() } else { self.link() };
-                let Some(link) = link else { return true };
+                let link = match from {
+                    Source::Peer(peer) => ViewerLink::Peer(peer.clone()),
+                    Source::Remote => match self.remotes.lock().unwrap().clone() {
+                        Some(link) => ViewerLink::Remote(link),
+                        None => return true,
+                    },
+                };
                 if !screen::supported() {
                     warn!("the peer asked to view this screen: not supported here yet");
                     return true;
                 }
                 let mut current = self.screen.lock().unwrap();
-                if current.as_ref().is_some_and(|share| share.remote != remote) {
-                    *current = None; // stop another viewer's share first
+                if let Some(other) = current.take_if(|share| share.to != viewer) {
+                    let to = other.to;
+                    drop(other); // stop another viewer's share first
+                    if let Viewer::Peer(id) = to
+                        && self.mode() != Mode::Controlled(id)
+                        && let Some(peer) = self.peer(id)
+                    {
+                        peer.link.take_back(); // so it doesn't wait for more
+                    }
                 }
                 // Asked again: from the start, so the viewer gets the pointer's look again.
                 if let Some(share) = current.as_mut() {
@@ -350,7 +448,7 @@ impl App {
                     text_size: p.text_size,
                     draw_cursor: cursor.is_none(),
                 };
-                self.send_displays(Some(link.clone()));
+                self.send_displays(&link);
                 match current.as_mut() {
                     Some(share) => {
                         share.host.update(params);
@@ -367,24 +465,24 @@ impl App {
                             let _rt = rt.enter();
                             link.send_video_frame(payload, keyframe)
                         });
-                        *current = Some(Share { host: ScreenHost::start(params, sink, ready), remote, cursor, sound });
+                        *current = Some(Share { host: ScreenHost::start(params, sink, ready), to: viewer, cursor, sound });
                         info!("sharing this screen");
                     }
                 }
                 drop(current);
                 self.refresh();
             }
-            Event::VideoStopped => self.stop_screen(remote),
+            Event::VideoStopped => self.stop_screen(viewer),
             Event::KeyframeRequested => {
                 if let Some(share) = self.screen.lock().unwrap().as_ref()
-                    && share.remote == remote
+                    && share.to == viewer
                 {
                     share.host.request_keyframe();
                 }
             }
             Event::VideoBitrate(kbps) => {
                 if let Some(share) = self.screen.lock().unwrap().as_ref()
-                    && share.remote == remote
+                    && share.to == viewer
                 {
                     share.host.set_bitrate(*kbps);
                 }
@@ -395,7 +493,7 @@ impl App {
     }
 
     /// The pointer over `display`, for the viewer at the other end of `link` to draw.
-    fn send_cursor(&self, link: &Arc<Link>, display: u32) -> Option<CursorSource> {
+    fn send_cursor(&self, link: &ViewerLink, display: u32) -> Option<CursorSource> {
         let (link, rt) = (link.clone(), self.rt.clone());
         CursorSource::start(display, Box::new(move |change| match change {
             CursorChange::Position { x, y, visible, shape } => link.send_cursor(x, y, visible, shape),
@@ -417,19 +515,52 @@ impl App {
     }
 
     /// What this computer plays, to the viewer at the other end of `link`.
-    fn send_sound(&self, link: &Arc<Link>) -> Option<SystemSound> {
+    fn send_sound(&self, link: &ViewerLink) -> Option<SystemSound> {
         let link = link.clone();
         SystemSound::start(Arc::new(move |payload| link.send_audio(payload)))
     }
 
-    // MARK: Viewing the peer's screen
+    // MARK: Viewing a peer's screen
 
-    fn open_viewer(&self) {
+    pub(crate) fn viewing(&self) -> Option<Arc<Peer>> {
+        let id = self.state.lock().unwrap().viewing?;
+        self.peer(id)
+    }
+
+    /// Shows this peer's screen, or closes it if it is shown. One at a time.
+    pub(crate) fn toggle_viewer(&self, peer: &Arc<Peer>) {
+        let before = self.viewing();
+        if let Some(before) = &before
+            && before.id == peer.id
+        {
+            return viewer::close();
+        }
+        if let Some(before) = before {
+            viewer::close();
+            // Its window tells once it is gone; the next one opens after that.
+            let Some(app) = self.me.upgrade() else { return };
+            let peer = peer.clone();
+            std::thread::spawn(move || {
+                for _ in 0..50 {
+                    if app.viewing().is_none_or(|p| p.id != before.id) && !viewer::is_open() {
+                        return app.open_viewer(&peer);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            return;
+        }
+        self.open_viewer(peer);
+    }
+
+    fn open_viewer(&self, peer: &Peer) {
         let Some(app) = self.me.upgrade() else { return };
-        let peer = self.state.lock().unwrap().peer_name.clone().unwrap_or_else(|| "The other computer".into());
+        self.state.lock().unwrap().viewing = Some(peer.id);
         let handler: viewer::ViewerHandler = Arc::new(move |event| app.viewer_event(event));
-        if let Some(size) = viewer::open(&format!("{peer}'s Screen"), handler) {
+        if let Some(size) = viewer::open(&format!("{}'s Screen", peer.name()), handler) {
             self.request_view(size, true);
+        } else {
+            self.state.lock().unwrap().viewing = None;
         }
         self.refresh();
     }
@@ -442,7 +573,7 @@ impl App {
             return;
         }
         self.state.lock().unwrap().viewer_size = Some(size);
-        let Some(link) = self.link() else { return };
+        let Some(peer) = self.viewing() else { return };
         let params = kvm_core::VideoParams {
             max_width: size.0.min(3840) as u16,
             max_height: size.1.min(2400) as u16,
@@ -456,16 +587,21 @@ impl App {
             text_size: 0,
         };
         let _rt = self.rt.enter();
-        link.request_video(params);
+        peer.link.request_video(params);
     }
 
     fn viewer_event(&self, event: ViewerEvent) {
         match event {
             ViewerEvent::Closed => {
-                self.state.lock().unwrap().viewer_size = None;
-                if let Some(link) = self.link() {
+                let peer = self.viewing();
+                {
+                    let mut s = self.state.lock().unwrap();
+                    s.viewing = None;
+                    s.viewer_size = None;
+                }
+                if let Some(peer) = peer {
                     let _rt = self.rt.enter();
-                    link.stop_video();
+                    peer.link.stop_video();
                 }
                 self.refresh();
             }
@@ -475,23 +611,22 @@ impl App {
                 if self.config.lock().unwrap().view_only {
                     return;
                 }
-                if self.mode() == Mode::Local {
-                    self.control_peer();
+                let Some(peer) = self.viewing() else { return };
+                if self.mode() != Mode::Controlling(peer.id) {
+                    self.control(&peer);
                 }
-                if self.mode() == Mode::Controlling
-                    && let Some(link) = self.link()
-                {
+                if self.mode() == Mode::Controlling(peer.id) {
                     let _rt = self.rt.enter();
-                    link.pointer_abs(x, y, 0);
+                    peer.link.pointer_abs(x, y, 0);
                 }
             }
         }
     }
 
-    fn stop_screen(&self, remote: bool) {
+    fn stop_screen(&self, viewer: Viewer) {
         let stopped = {
             let mut current = self.screen.lock().unwrap();
-            if current.as_ref().is_some_and(|share| share.remote == remote) { current.take() } else { None }
+            current.take_if(|share| share.to == viewer)
         };
         if stopped.is_some() {
             drop(stopped); // joins the capture thread, outside the lock
@@ -520,64 +655,92 @@ impl App {
         self.config.lock().unwrap().auto_update
     }
 
-    fn sharing(&self) -> bool {
-        self.screen.lock().unwrap().is_some()
+    /// Who this screen goes to, if anyone.
+    pub(crate) fn shared_with(&self) -> Option<Viewer> {
+        self.screen.lock().unwrap().as_ref().map(|share| share.to)
     }
 
-    fn mode(&self) -> Mode {
+    pub(crate) fn sharing(&self) -> bool {
+        self.shared_with().is_some()
+    }
+
+    pub(crate) fn mode(&self) -> Mode {
         self.state.lock().unwrap().mode
     }
 
     // MARK: Control
 
-    fn toggle(&self) {
+    /// A peer's shortcut: control it, come back from it, or switch to it from another.
+    pub(crate) fn toggle(&self, peer: &Arc<Peer>) {
         match self.mode() {
-            Mode::Local => self.control_peer(),
-            Mode::Controlling => self.return_to_local(true),
-            Mode::Controlled => {}
+            Mode::Controlling(id) if id == peer.id => self.return_to_local(true),
+            Mode::Controlling(_) => {
+                if !peer.link.is_connected() {
+                    self.return_to_local(true); // rather than stay on the other one
+                }
+                self.control(peer);
+            }
+            Mode::Local => self.control(peer),
+            Mode::Controlled(_) => {} // the shortcut belongs to the computer in control
         }
     }
 
-    fn control_peer(&self) {
-        let Some(link) = self.link() else { return };
-        if !link.is_connected() {
-            link.retry_now();
-            warn!("can't control the peer: not connected");
+    /// Takes control of `peer`, from this computer or straight from another peer.
+    fn control(&self, peer: &Arc<Peer>) {
+        if !peer.link.is_connected() {
+            peer.link.retry_now();
+            warn!("can't control {}: not connected", peer.name());
             return;
         }
-        {
+        let previous = {
             let mut s = self.state.lock().unwrap();
-            if s.mode != Mode::Local {
+            let previous = s.mode;
+            if matches!(previous, Mode::Controlled(_)) || previous == Mode::Controlling(peer.id) {
                 return;
             }
-            s.mode = Mode::Controlling;
+            s.mode = Mode::Controlling(peer.id);
+            previous
+        };
+        if let Mode::Controlling(id) = previous
+            && let Some(old) = self.peer(id)
+        {
+            old.link.leave();
         }
-        link.enter();
-        capture::set_remote(true);
-        info!("controlling the peer");
+        peer.link.enter();
+        if previous == Mode::Local {
+            capture::set_remote(true);
+        }
+        info!("controlling {}", peer.name());
         self.refresh();
     }
 
-    fn return_to_local(&self, notify_peer: bool) {
+    pub(crate) fn return_to_local(&self, notify_peer: bool) {
+        let Mode::Controlling(id) = self.mode() else { return };
+        self.return_from(id, notify_peer);
+    }
+
+    /// Back to this computer, if it controls that peer.
+    fn return_from(&self, id: EndpointId, notify_peer: bool) {
         {
             let mut s = self.state.lock().unwrap();
-            if s.mode != Mode::Controlling {
+            if s.mode != Mode::Controlling(id) {
                 return;
             }
             s.mode = Mode::Local;
         }
         capture::set_remote(false);
-        if notify_peer && let Some(link) = self.link() {
-            link.leave();
+        if notify_peer && let Some(peer) = self.peer(id) {
+            peer.link.leave();
         }
         info!("back to this computer");
         self.refresh();
     }
 
-    fn release_control(&self) {
+    /// That peer stopped controlling this computer (or went away).
+    fn release_control(&self, id: EndpointId) {
         let was = {
             let mut s = self.state.lock().unwrap();
-            let was = s.mode == Mode::Controlled;
+            let was = s.mode == Mode::Controlled(id);
             if was {
                 s.mode = Mode::Local;
             }
@@ -618,15 +781,17 @@ impl App {
     }
 
     /// How to wake this computer over the network.
-    fn send_wake_address(&self, link: &Option<Arc<Link>>) {
-        if let (Some(link), Some(mac)) = (link, presence::mac_address()) {
+    fn send_wake_address(&self, link: &Link) {
+        if let Some(mac) = presence::mac_address() {
             link.send_wake_address(mac);
         }
     }
 
     /// Where this computer's displays are, for the peer and the remote controls.
-    fn send_displays(&self, link: Option<Arc<Link>>) {
-        let Some(link) = link.filter(|l| l.is_connected()) else { return };
+    fn send_displays(&self, link: &Link) {
+        if !link.is_connected() {
+            return;
+        }
         let list = screen::displays();
         if !list.is_empty() {
             let _rt = self.rt.enter();
@@ -650,84 +815,87 @@ impl App {
 
     // MARK: Core events
 
-    fn event(&self, event: Event) {
+    fn event(&self, peer: &Arc<Peer>, event: Event) {
         self.note_transfer(&event);
-        if self.screen_event(&event, false) {
+        if self.screen_event(&event, &Source::Peer(peer.clone())) {
             return;
         }
-        let controlled = || self.mode() == Mode::Controlled;
+        let controlled = || self.mode() == Mode::Controlled(peer.id);
         match event {
             Event::Connected { name, .. } => {
                 info!("connected to {name}");
-                self.send_wake_address(&self.link());
-                self.send_displays(self.link());
-                {
-                    let mut s = self.state.lock().unwrap();
-                    s.connected = true;
-                    s.stalled = false;
-                    s.peer_name = Some(name.clone());
-                }
+                self.send_wake_address(&peer.link);
+                self.send_displays(&peer.link);
+                peer.set(|p| (p.connected, p.stalled, p.name) = (true, false, name.clone()));
                 let mut config = self.config.lock().unwrap();
-                if config.peer_name.as_deref() != Some(&name) {
-                    config.peer_name = Some(name);
+                if let Some(saved) = config.peer_mut(&peer.id.to_string())
+                    && saved.name.as_deref() != Some(&name)
+                {
+                    saved.name = Some(name);
                     config.save(&self.config_dir);
                 }
                 drop(config);
-                if let Some(size) = viewer::size() {
+                if self.viewing().is_some_and(|p| p.id == peer.id)
+                    && let Some(size) = viewer::size()
+                {
                     self.request_view(size, true); // the viewer was open: resume the picture
                 }
                 self.refresh();
             }
             Event::Disconnected { reason } => {
-                info!("disconnected: {reason}");
-                self.return_to_local(false);
-                self.release_control();
-                self.stop_screen(false);
-                {
-                    let mut s = self.state.lock().unwrap();
-                    s.connected = false;
-                    s.latency_ms = None;
-                }
+                info!("disconnected from {}: {reason}", peer.name());
+                self.return_from(peer.id, false);
+                self.release_control(peer.id);
+                self.stop_screen(Viewer::Peer(peer.id));
+                peer.set(|p| (p.connected, p.stalled, p.latency_ms) = (false, false, None));
                 self.refresh();
             }
             Event::Stalled => {
-                self.return_to_local(false);
-                self.release_control();
-                self.stop_screen(false);
-                self.state.lock().unwrap().stalled = true;
+                self.return_from(peer.id, false);
+                self.release_control(peer.id);
+                self.stop_screen(Viewer::Peer(peer.id));
+                peer.set(|p| p.stalled = true);
                 self.refresh();
             }
             Event::Recovered => {
-                self.state.lock().unwrap().stalled = false;
+                peer.set(|p| p.stalled = false);
                 self.refresh();
             }
             Event::Latency(rtt) => {
                 let ms = rtt.as_secs_f64() * 1000.0;
-                let mut s = self.state.lock().unwrap();
-                s.latency_ms = Some(s.latency_ms.map_or(ms, |e| e * 0.9 + ms * 0.1));
+                peer.set(|p| p.latency_ms = Some(p.latency_ms.map_or(ms, |e| e * 0.9 + ms * 0.1)));
             }
             Event::Entered => {
-                info!("the peer took control");
+                info!("{} took control", peer.name());
                 self.return_to_local(true);
-                self.state.lock().unwrap().mode = Mode::Controlled;
+                let previous = {
+                    let mut s = self.state.lock().unwrap();
+                    std::mem::replace(&mut s.mode, Mode::Controlled(peer.id))
+                };
+                // One at a time: another one is told that its turn is over.
+                if let Mode::Controlled(other) = previous
+                    && other != peer.id
+                    && let Some(other) = self.peer(other)
+                {
+                    other.link.take_back();
+                    self.injector.end();
+                }
                 *self.mac_keys.lock().unwrap() = MacKeys::default();
                 presence::wake_display();
                 self.injector.begin();
                 self.refresh();
             }
             Event::Left => {
-                info!("the peer released control");
-                self.release_control();
+                info!("{} released control", peer.name());
+                self.release_control(peer.id);
             }
             Event::TakenBack => {
-                info!("the peer took their computer back");
-                self.return_to_local(false);
+                info!("{} was taken back", peer.name());
+                self.return_from(peer.id, false);
             }
             Event::Move { dx, dy } if controlled() => {
-                if let Some(exit) = self.injector.motion(dx, dy)
-                    && let Some(link) = self.link()
-                {
-                    link.edge_exit(exit.edge, exit.along, exit.display);
+                if let Some(exit) = self.injector.motion(dx, dy) {
+                    peer.link.edge_exit(exit.edge, exit.along, exit.display);
                 }
             }
             Event::Confine { display, edges } if controlled() => self.injector.confine(display, edges),
@@ -740,7 +908,7 @@ impl App {
             Event::Text(text) if controlled() => self.injector.text(&text),
             Event::PointerAbs { x, y, display } if controlled() => self.injector.warp(x, y, display),
             Event::Microphone(payload) if controlled() => self.feed_microphone(&payload),
-            Event::VideoFrame { payload, .. } => viewer::frame(payload),
+            Event::VideoFrame { payload, .. } if self.state.lock().unwrap().viewing == Some(peer.id) => viewer::frame(payload),
             Event::Clipboard(payload) => {
                 if self.config.lock().unwrap().share_clipboard {
                     if let Some(notice) = clipboard::decode_files_too_large(&payload) {
@@ -763,12 +931,16 @@ impl App {
                     self.return_to_local(true); // nothing to control on a locked screen
                     *self.locked_by_peer.lock().unwrap() = Some(Instant::now());
                     self.injector.lock_screen();
+                    // Our own lock isn't passed on then: do it here.
+                    for other in self.peers().iter().filter(|p| p.id != peer.id && p.link.is_connected()) {
+                        other.link.send_lock();
+                    }
                 }
             }
             // Files copied on a Mac arrive for its clipboard (clipboard = true): not offered
             // for pasting here yet, so only files sent on purpose are announced.
             Event::FileReceived { path, index, count, clipboard: false, .. } if index + 1 == count => {
-                let peer = self.state.lock().unwrap().peer_name.clone().unwrap_or_else(|| "The other computer".into());
+                let peer = peer.name();
                 std::thread::spawn(move || {
                     let what = if count == 1 { "a file".to_string() } else { format!("{count} files") };
                     if dialog::ask("KVM", &format!("{peer} sent {what} to your Downloads folder. Show it?")) {
@@ -862,34 +1034,34 @@ impl App {
         info!("paired with {name} ({id})");
         {
             let mut config = self.config.lock().unwrap();
-            config.peer_id = Some(id.to_string());
-            config.peer_name = Some(name.clone());
+            config.add_peer(&id.to_string(), &name);
             config.save(&self.config_dir);
         }
-        self.state.lock().unwrap().peer_name = Some(name);
         self.set_pairing_mode(false);
-        self.connect(id);
+        self.connect(id, name);
+        self.update_hotkeys();
         self.refresh();
     }
 
-    fn unpair(&self) {
-        self.return_to_local(true);
-        self.release_control();
-        *self.link.lock().unwrap() = None; // dropping the link closes the session
+    pub(crate) fn unpair(&self, peer: &Arc<Peer>) {
+        self.return_from(peer.id, true);
+        self.release_control(peer.id);
+        self.stop_screen(Viewer::Peer(peer.id));
+        if self.viewing().is_some_and(|p| p.id == peer.id) {
+            viewer::close();
+        }
+        self.peers.lock().unwrap().retain(|p| p.id != peer.id); // dropping the link closes the session
         {
             let mut config = self.config.lock().unwrap();
-            config.peer_id = None;
-            config.peer_name = None;
+            let id = peer.id.to_string();
+            config.peers.retain(|p| p.id != id);
             config.save(&self.config_dir);
         }
-        let mut s = self.state.lock().unwrap();
-        s.connected = false;
-        s.peer_name = None;
-        drop(s);
+        self.update_hotkeys();
         self.refresh();
     }
 
-    fn set_pairing_mode(&self, on: bool) {
+    pub(crate) fn set_pairing_mode(&self, on: bool) {
         let _rt = self.rt.enter();
         self.node.set_discoverable(on);
         self.state.lock().unwrap().pairing_until = on.then(|| Instant::now() + PAIRING_WINDOW);
@@ -911,7 +1083,7 @@ impl App {
 
     // MARK: Clipboard
 
-    /// Sends what is copied here to the connected peer and remote controls, and sets what
+    /// Sends what is copied here to the connected peers and remote controls, and sets what
     /// arrives from them (which isn't passed on).
     fn clipboard_loop(&self) {
         let Some(incoming) = self.clipboard_rx.lock().unwrap().take() else { return };
@@ -954,19 +1126,19 @@ impl App {
             if !board.changed() || !self.config.lock().unwrap().share_clipboard {
                 continue;
             }
-            let peer = self.link().filter(|l| l.is_connected());
+            let peers: Vec<Arc<Peer>> = self.peers().into_iter().filter(|p| p.link.is_connected()).collect();
             let remotes = self.remotes.lock().unwrap().clone().filter(|l| l.is_connected());
-            if peer.is_none() && remotes.is_none() {
+            if peers.is_empty() && remotes.is_none() {
                 continue;
             }
             let Some(copied) = board.read() else { continue };
             if !copied.files.is_empty() {
-                if let Some(link) = peer {
-                    self.share_copied_files(&link, copied.files);
+                for peer in peers {
+                    self.share_copied_files(&peer.link, copied.files.clone());
                 }
             } else if let Some(payload) = clipboard::encode_contents(&copied) {
                 let _rt = self.rt.enter();
-                for link in [peer, remotes].into_iter().flatten() {
+                for link in peers.iter().map(|p| &p.link).chain(remotes.as_deref()) {
                     link.send_clipboard(payload.clone());
                 }
             }
@@ -991,32 +1163,7 @@ impl App {
         }
     }
 
-    // MARK: Tray
-
-    fn status(&self) -> String {
-        if self.peer_id().is_none() && self.config.lock().unwrap().remotes.is_empty() {
-            return "KVM: not paired".into();
-        }
-        let sharing = if self.sharing() { ", sharing this screen" } else { "" };
-        let s = self.state.lock().unwrap();
-        if let Some(remote) = &s.remote_controlling {
-            return format!("KVM: {remote} is controlling this computer{sharing}");
-        }
-        if self.peer_id().is_none() {
-            return format!("KVM: ready for your iPhone or iPad{sharing}");
-        }
-        let peer = s.peer_name.clone().unwrap_or_else(|| "the other computer".into());
-        match (s.connected, s.stalled, s.mode) {
-            (false, _, _) => format!("KVM: connecting to {peer}…"),
-            (true, true, _) => format!("KVM: connection to {peer} lost, waiting…"),
-            (true, false, Mode::Controlling) => format!("KVM: controlling {peer}"),
-            (true, false, Mode::Controlled) => format!("KVM: {peer} is controlling this computer{sharing}"),
-            (true, false, Mode::Local) => match s.latency_ms {
-                Some(ms) => format!("KVM: connected to {peer} ({ms:.0} ms){sharing}"),
-                None => format!("KVM: connected to {peer}{sharing}"),
-            },
-        }
-    }
+    // MARK: Microphone and panel
 
     /// The controller's microphone, while it controls this computer.
     fn feed_microphone(&self, payload: &[u8]) {
@@ -1028,11 +1175,11 @@ impl App {
     /// Starts or stops sending the microphone (on while controlling the peer, if wanted),
     /// and silences the received one once nothing controls this computer.
     fn update_microphone(&self) {
-        let controlled = self.mode() == Mode::Controlled || self.state.lock().unwrap().remote_controlling.is_some();
+        let controlled = matches!(self.mode(), Mode::Controlled(_)) || self.state.lock().unwrap().remote_controlling.is_some();
         if !controlled && let Some(feed) = self.mic_feed.lock().unwrap().as_ref() {
             feed.stop();
         }
-        let want = self.config.lock().unwrap().send_microphone && self.mode() == Mode::Controlling;
+        let want = self.config.lock().unwrap().send_microphone && matches!(self.mode(), Mode::Controlling(_));
         let mut current = self.microphone.lock().unwrap();
         if !want {
             if current.take().is_some() {
@@ -1046,10 +1193,11 @@ impl App {
         let me = self.me.clone();
         *current = Microphone::start(Box::new(move |payload| {
             if let Some(app) = me.upgrade()
-                && let Some(link) = app.link()
+                && let Mode::Controlling(id) = app.mode()
+                && let Some(peer) = app.peer(id)
             {
                 let _rt = app.rt.enter();
-                link.send_microphone(payload);
+                peer.link.send_microphone(payload);
             }
         }));
         if current.is_some() {
@@ -1059,28 +1207,30 @@ impl App {
 
     /// Who uses this computer, on screen with a way to end it.
     fn update_indicator(&self) {
-        let viewed_by_remote = self.screen.lock().unwrap().as_ref().map(|share| share.remote);
-        let remote_name = self.remote_name();
-        let s = self.state.lock().unwrap();
         let what = |controlling: bool, viewing: bool| match (controlling, viewing) {
             (true, true) => Some("is controlling and viewing this computer"),
             (true, false) => Some("is controlling this computer"),
             (false, true) => Some("is viewing this screen"),
             (false, false) => None,
         };
-        let peer = s.peer_name.clone().unwrap_or_else(|| "The other computer".into());
-        let notices = if self.config.lock().unwrap().show_indicator {
-            [
-                (TAKE_BACK, peer, what(s.mode == Mode::Controlled, viewed_by_remote == Some(false))),
-                (TAKE_BACK_REMOTE, remote_name, what(s.remote_controlling.is_some(), viewed_by_remote == Some(true))),
-            ]
+        let (mode, viewer) = (self.mode(), self.shared_with());
+        let remote = self.state.lock().unwrap().remote_controlling.is_some();
+        let mut users: Vec<(String, String, Option<&str>)> = self
+            .peers()
+            .iter()
+            .map(|p| {
+                let using = what(mode == Mode::Controlled(p.id), viewer == Some(Viewer::Peer(p.id)));
+                (format!("{TAKE_BACK}{}", p.id), p.name(), using)
+            })
+            .collect();
+        users.push((TAKE_BACK_REMOTE.into(), self.remote_name(), what(remote, viewer == Some(Viewer::Remote))));
+        if !self.config.lock().unwrap().show_indicator {
+            users.clear();
+        }
+        let notices = users
             .into_iter()
-            .filter_map(|(id, name, what)| Some(indicator::Notice { id: id.into(), text: format!("{name} {}", what?) }))
-            .collect()
-        } else {
-            Vec::new()
-        };
-        drop(s);
+            .filter_map(|(id, name, what)| Some(indicator::Notice { id, text: format!("{name} {}", what?) }))
+            .collect();
         let me = self.me.clone();
         indicator::show(notices, Arc::new(move |id| {
             if let Some(app) = me.upgrade() {
@@ -1089,138 +1239,30 @@ impl App {
         }));
     }
 
-    /// The user here wants this computer back from the peer, or from a remote control.
-    fn take_back(&self, remote: bool) {
-        let link = if remote { self.remotes.lock().unwrap().clone() } else { self.link() };
+    /// The user here wants this computer back from whoever uses it.
+    pub(crate) fn take_back(&self, from: Viewer) {
         let _rt = self.rt.enter();
-        if link.is_some_and(|l| l.take_back()) {
+        let taken = match from {
+            Viewer::Peer(id) => self.peer(id).is_some_and(|p| p.link.take_back()),
+            Viewer::Remote => self.remotes.lock().unwrap().clone().is_some_and(|l| l.take_back()),
+        };
+        if taken {
             info!("took this computer back");
         }
     }
 
-    /// Rebuilds the tray menu from the current state (and follows it with the microphone).
+    /// Everything that shows the state follows it: the microphone, the panel, the menu.
     pub fn refresh(&self) {
         self.update_microphone();
         self.update_indicator();
-        let config = self.config.lock().unwrap().clone();
-        let status = self.status();
-        let hotkey = kvm_platform::Hotkey::from(config.hotkey).label();
-        let s = self.state.lock().unwrap();
-        let peer = s.peer_name.clone().unwrap_or_else(|| "the other computer".into());
-        let mut menu = vec![MenuEntry::disabled(status.trim_start_matches("KVM: ").to_string())];
-        if config.peer_id.is_some() {
-            menu.push(match s.mode {
-                Mode::Controlling => MenuEntry::item("control", format!("Return to This Computer\t{hotkey}")),
-                Mode::Controlled => MenuEntry::item(TAKE_BACK, format!("Take This Computer Back From {peer}")),
-                Mode::Local => MenuEntry::Item {
-                    id: "control".into(),
-                    label: format!("Control {peer}\t{hotkey}"),
-                    enabled: s.connected && !s.stalled,
-                    checked: None,
-                },
-            });
-        }
-        if let Some(remote) = &s.remote_controlling {
-            menu.push(MenuEntry::item(TAKE_BACK_REMOTE, format!("Take This Computer Back From {remote}")));
-        }
-        menu.push(MenuEntry::Separator);
-
-        let mut machines: Vec<MenuEntry> = s
-            .discovered
-            .iter()
-            .filter(|(id, _)| Some(id.to_string()) != config.peer_id)
-            .map(|(id, name)| {
-                let asking = s.asking == Some(*id);
-                MenuEntry::Item {
-                    id: format!("pair:{id}"),
-                    label: if asking { format!("{name} (waiting for it to allow…)") } else { name.clone() },
-                    enabled: s.asking.is_none(),
-                    checked: None,
-                }
-            })
-            .collect();
-        if machines.is_empty() {
-            machines.push(MenuEntry::disabled("None found: open KVM Settings on the Mac"));
-        }
-        menu.push(MenuEntry::Submenu { label: "Pair With".into(), children: machines });
-        // Where mDNS is blocked (guest and office networks): pair by ID, through the clipboard.
-        menu.push(MenuEntry::Submenu {
-            label: "Pair Over the Internet".into(),
-            children: vec![
-                MenuEntry::item("copy-id", "Copy This Computer's ID"),
-                MenuEntry::Item {
-                    id: "pair-clipboard".into(),
-                    label: "Pair With the ID on the Clipboard".into(),
-                    enabled: s.asking.is_none(),
-                    checked: None,
-                },
-            ],
-        });
-        menu.push(MenuEntry::check("pairing", "Allow Pairing (2 minutes)", s.pairing_until.is_some()));
-        if config.peer_id.is_some() {
-            menu.push(MenuEntry::item("unpair", format!("Unpair {peer}")));
-        }
-        let mut remotes = Vec::new();
-        if cfg!(target_os = "linux") {
-            remotes.push(MenuEntry::item("show-code", "Pair With a Code to Scan…"));
-        }
-        for (id, name) in &config.remotes {
-            remotes.push(MenuEntry::item(&format!("remove-remote:{id}"), format!("Remove {name}")));
-        }
-        if config.remotes.is_empty() && !cfg!(target_os = "linux") {
-            remotes.push(MenuEntry::disabled("None: Allow Pairing here, then on the iPhone or iPad"));
-            remotes.push(MenuEntry::disabled("tap + > Enter Computer ID (Copy This Computer's ID)"));
-        }
-        menu.push(MenuEntry::Submenu { label: "iPhone and iPad".into(), children: remotes });
-        drop(s);
-        menu.push(MenuEntry::Separator);
-        if config.peer_id.is_some() {
-            let connected = self.state.lock().unwrap().connected;
-            menu.push(MenuEntry::Item {
-                id: "send-files".into(),
-                label: format!("Send Files to {peer}…"),
-                enabled: connected,
-                checked: None,
-            });
-        }
-        if config.peer_id.is_some() && viewer::supported() {
-            let connected = self.state.lock().unwrap().connected;
-            menu.push(if viewer::is_open() {
-                MenuEntry::item("view", format!("Close {peer}'s Screen"))
-            } else {
-                MenuEntry::Item { id: "view".into(), label: format!("View {peer}'s Screen"), enabled: connected, checked: None }
-            });
-            menu.push(MenuEntry::check("view-only", "View Only (Clicking Doesn't Take Control)", config.view_only));
-        }
-        menu.push(MenuEntry::item("received", "Show Received Files"));
-        if self.sharing() {
-            menu.push(MenuEntry::item("stop-sharing", "Stop Sharing This Screen"));
-        }
-        menu.push(MenuEntry::check("clipboard", "Share Clipboard", config.share_clipboard));
-        menu.push(MenuEntry::check("swap", "Mac's Command Key Is Ctrl", config.swap_ctrl_cmd));
-        menu.push(MenuEntry::check("lock", "Lock Both Screens Together", config.lock_together));
-        if cfg!(target_os = "linux") {
-            menu.push(MenuEntry::check("indicator", "Show Who Is Using This Computer", config.show_indicator));
-        }
-        if microphone::supported() {
-            menu.push(MenuEntry::check("microphone", "Send Microphone While Controlling", config.send_microphone));
-        }
-        if updater::available() {
-            menu.push(MenuEntry::item("update", "Check for Updates…"));
-            if cfg!(target_os = "linux") {
-                menu.push(MenuEntry::check("auto-update", "Install Updates Automatically", config.auto_update));
-            }
-        }
-        menu.push(MenuEntry::item("log", "Show Log"));
-        menu.push(MenuEntry::Separator);
-        menu.push(MenuEntry::item("quit", "Quit KVM"));
-        ui::set_menu(menu);
-        ui::set_tooltip(&status);
+        self.update_menu();
     }
 
     pub fn shutdown(&self) {
         self.return_to_local(true);
-        self.release_control();
+        if let Mode::Controlled(id) = self.mode() {
+            self.release_control(id);
+        }
         self.release_remote();
         self.screen.lock().unwrap().take();
         self.microphone.lock().unwrap().take();
@@ -1229,26 +1271,11 @@ impl App {
     }
 }
 
-/// What the code to scan holds (docs/protocol.md), as the Mac shows it.
-#[cfg(any(target_os = "linux", test))]
-fn pairing_link(id: &str, name: &str) -> String {
-    let mut link = format!("kvm://pair?id={id}&name=");
-    for b in name.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-            link.push(b as char);
-        } else {
-            link.push_str(&format!("%{b:02X}"));
-        }
-    }
-    link
-}
-
 impl Delegate for App {
     fn input(&self, input: Input) {
-        if self.mode() != Mode::Controlling {
-            return;
-        }
-        let Some(link) = self.link() else { return };
+        let Mode::Controlling(id) = self.mode() else { return };
+        let Some(peer) = self.peer(id) else { return };
+        let link = &peer.link;
         match input {
             Input::Motion { dx, dy } => link.send_motion(dx, dy, 0, 0),
             Input::Scroll { dx, dy } => link.send_motion(0, 0, dx, dy),
@@ -1259,8 +1286,10 @@ impl Delegate for App {
         }
     }
 
-    fn hotkey(&self) {
-        self.toggle();
+    fn hotkey(&self, id: &str) {
+        if let Some(peer) = self.peer_named(id) {
+            self.toggle(&peer);
+        }
     }
 
     fn displays_changed(&self) {
@@ -1273,9 +1302,12 @@ impl Delegate for App {
                 return;
             }
             app.injector.displays_changed();
-            app.send_displays(app.link());
-            let remotes = app.remotes.lock().unwrap().clone();
-            app.send_displays(remotes);
+            for peer in app.peers() {
+                app.send_displays(&peer.link);
+            }
+            if let Some(link) = app.remotes.lock().unwrap().clone() {
+                app.send_displays(&link);
+            }
         });
     }
 
@@ -1283,132 +1315,21 @@ impl Delegate for App {
         if self.locked_by_peer.lock().unwrap().is_some_and(|t| t.elapsed() < LOCK_ECHO) {
             return;
         }
-        let connected = self.state.lock().unwrap().connected;
-        if connected && self.config.lock().unwrap().lock_together && let Some(link) = self.link() {
-            info!("screen locked: locking the peer too");
+        if !self.config.lock().unwrap().lock_together {
+            return;
+        }
+        let connected: Vec<Arc<Peer>> = self.peers().into_iter().filter(|p| p.link.is_connected()).collect();
+        if !connected.is_empty() {
+            info!("screen locked: locking the others too");
             self.return_to_local(true);
-            link.send_lock();
+            for peer in connected {
+                peer.link.send_lock();
+            }
         }
     }
 
     fn menu(&self, id: &str) {
-        match id {
-            "control" => self.toggle(),
-            "pairing" => {
-                let on = self.state.lock().unwrap().pairing_until.is_none();
-                self.set_pairing_mode(on);
-            }
-            #[cfg(target_os = "linux")]
-            "show-code" => {
-                self.set_pairing_mode(true);
-                let name = crate::config::computer_name();
-                kvm_platform::qr::show(&pairing_link(&self.node.id().to_string(), &name), "Pair an iPhone or iPad", &[
-                    "Scan this with the Camera, or in the KVM app tap +",
-                    "and Scan Pairing Code. Then allow it on this computer.",
-                    "The code works for 2 minutes.",
-                ]);
-            }
-            "unpair" => self.unpair(),
-            "clipboard" | "swap" | "lock" | "view-only" | "microphone" | "indicator" | "auto-update" => {
-                let mut config = self.config.lock().unwrap();
-                let setting = match id {
-                    "clipboard" => &mut config.share_clipboard,
-                    "swap" => &mut config.swap_ctrl_cmd,
-                    "view-only" => &mut config.view_only,
-                    "microphone" => &mut config.send_microphone,
-                    "indicator" => &mut config.show_indicator,
-                    "auto-update" => &mut config.auto_update,
-                    _ => &mut config.lock_together,
-                };
-                *setting = !*setting;
-                config.save(&self.config_dir);
-                #[cfg(target_os = "linux")]
-                updater::set_automatic(config.auto_update);
-                drop(config);
-                self.refresh();
-            }
-            TAKE_BACK => self.take_back(false),
-            TAKE_BACK_REMOTE => self.take_back(true),
-            "update" => updater::check_now(),
-            "send-files" => {
-                if let Some(app) = self.me.upgrade() {
-                    std::thread::spawn(move || {
-                        let paths = dialog::choose_files("Send Files");
-                        if paths.is_empty() {
-                            return;
-                        }
-                        let _rt = app.rt.enter();
-                        match app.link().and_then(|l| l.send_files(paths.clone(), false)) {
-                            Some(transfer) => info!("sending {} item(s), transfer {transfer}", paths.len()),
-                            None => dialog::tell("KVM", "Not connected to the other computer."),
-                        }
-                    });
-                }
-            }
-            "received" => open(&crate::config::downloads_dir()),
-            "view" => {
-                if viewer::is_open() {
-                    viewer::close();
-                } else {
-                    self.open_viewer();
-                }
-            }
-            "stop-sharing" => {
-                // Tells the viewer, which would otherwise wait for more.
-                let remote = self.screen.lock().unwrap().as_ref().map(|share| share.remote);
-                if let Some(remote) = remote {
-                    self.take_back(remote);
-                }
-            }
-            "copy-id" => {
-                let _ = self.clipboard_in.send(ClipboardIn::Contents(Copied { text: Some(self.node.id().to_string()), ..Default::default() }));
-            }
-            "pair-clipboard" => {
-                let text = kvm_platform::clipboard::Clipboard::new().ok().and_then(|mut c| c.text()).unwrap_or_default();
-                let id = text.trim().to_lowercase();
-                match id.parse::<EndpointId>() {
-                    Ok(peer) if id.len() == 64 && peer != self.node.id() => {
-                        let _rt = self.rt.enter();
-                        self.state.lock().unwrap().asking = Some(peer);
-                        self.node.request_pairing(peer, false);
-                        self.refresh();
-                        std::thread::spawn(|| {
-                            dialog::tell("KVM", "Asked the other computer to pair. Allow it there (its KVM Settings must be open) and check that both show the same code.")
-                        });
-                    }
-                    _ => {
-                        std::thread::spawn(|| {
-                            dialog::tell("KVM", "Copy the other computer's ID first: on a Mac, KVM Settings > Pair over the internet; here, Copy This Computer's ID.")
-                        });
-                    }
-                }
-            }
-            "log" => open(&crate::config::log_dir().join("kvm.log")),
-            "quit" => {
-                #[cfg(target_os = "linux")]
-                updater::dont_relaunch();
-                ui::quit()
-            }
-            _ if id.starts_with("remove-remote:") => {
-                let removed = id.trim_start_matches("remove-remote:");
-                let mut config = self.config.lock().unwrap();
-                config.remotes.remove(removed);
-                config.save(&self.config_dir);
-                drop(config);
-                if let Some(app) = self.me.upgrade() {
-                    app.listen_remotes(); // drops a session it had
-                }
-                self.refresh();
-            }
-            _ => {
-                if let Some(peer) = id.strip_prefix("pair:").and_then(|s| s.parse::<EndpointId>().ok()) {
-                    let _rt = self.rt.enter();
-                    self.state.lock().unwrap().asking = Some(peer);
-                    self.node.request_pairing(peer, false);
-                    self.refresh();
-                }
-            }
-        }
+        self.chosen(id);
     }
 }
 
@@ -1449,7 +1370,7 @@ fn reveal(path: &std::path::Path) {
 }
 
 /// Opens a file with its default app.
-fn open(path: &std::path::Path) {
+pub(crate) fn open(path: &std::path::Path) {
     let result = if cfg!(windows) {
         std::process::Command::new("explorer").arg(path).spawn()
     } else {
@@ -1457,13 +1378,5 @@ fn open(path: &std::path::Path) {
     };
     if let Err(err) = result {
         warn!("opening {}: {err}", path.display());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn the_code_to_scan_survives_any_name() {
-        assert_eq!(super::pairing_link("ab12", "Studio di Zoë & co"), "kvm://pair?id=ab12&name=Studio%20di%20Zo%C3%AB%20%26%20co");
     }
 }

@@ -164,7 +164,7 @@ pub mod viewer {
 }
 
 pub mod capture {
-    pub fn set_hotkey(_hotkey: crate::Hotkey) {}
+    pub fn set_hotkeys(_hotkeys: Vec<(crate::Hotkey, String)>) {}
     pub fn set_remote(_on: bool) {}
     pub fn is_remote() -> bool {
         false
@@ -177,7 +177,7 @@ pub mod ui {
     pub fn set_menu(_entries: Vec<crate::MenuEntry>) {}
     pub fn set_tooltip(_text: &str) {}
     pub fn quit() {}
-    pub fn run(_delegate: Arc<dyn crate::Delegate>, _hotkey: crate::Hotkey) -> anyhow::Result<()> {
+    pub fn run(_delegate: Arc<dyn crate::Delegate>) -> anyhow::Result<()> {
         anyhow::bail!("this platform has no desktop app here (use the Mac app on macOS)")
     }
 }

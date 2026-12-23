@@ -1,5 +1,5 @@
 //! Low-level keyboard and mouse hooks, installed on the UI thread by [`super::ui::run`].
-//! Always: the switching shortcut. While remote (controlling the peer): every key, button,
+//! Always: the switching shortcuts. While remote (controlling the peer): every key, button,
 //! wheel and motion goes to the delegate and is kept from Windows. The pointer is parked
 //! in the middle of the main screen meanwhile; motion is how far each event would have
 //! moved it from there, and a cursorless window under it hides it ([`super::ui`]).
@@ -22,22 +22,22 @@ use crate::{Delegate, Hotkey, Input};
 static DELEGATE: OnceLock<Arc<dyn Delegate>> = OnceLock::new();
 static REMOTE: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<State> = Mutex::new(State {
-    hotkey: Hotkey::DEFAULT,
+    hotkeys: Vec::new(),
     modifiers: 0,
     seen_down: None,
-    hotkey_key_down: false,
+    hotkey_key_down: None,
     center: POINT { x: 0, y: 0 },
 });
 
 struct State {
-    hotkey: Hotkey,
+    hotkeys: Vec<(Hotkey, String)>,
     /// Modifier keys held right now: bit n for HID usage 0xE0 + n (key repeat sets it again).
     modifiers: u8,
     /// Keys Windows saw go down: their releases still reach Windows while remote, so
     /// nothing stays stuck there (e.g. the shortcut's own modifiers).
     seen_down: Option<HashSet<u16>>,
-    /// The shortcut's key is down: its release is swallowed too.
-    hotkey_key_down: bool,
+    /// A shortcut's key that is down: its release is swallowed too.
+    hotkey_key_down: Option<u16>,
     center: POINT,
 }
 
@@ -46,8 +46,9 @@ const NOTCH: i32 = 120;
 /// Wheel delta per pixel of smooth scrolling (a notch scrolls about ten pixels).
 const PER_PIXEL: i32 = 12;
 
-pub fn set_hotkey(hotkey: Hotkey) {
-    STATE.lock().unwrap().hotkey = hotkey;
+/// The switching shortcuts, each with the id [`Delegate::hotkey`] gets.
+pub fn set_hotkeys(hotkeys: Vec<(Hotkey, String)>) {
+    STATE.lock().unwrap().hotkeys = hotkeys;
 }
 
 /// Starts or stops capturing for the peer.
@@ -136,25 +137,27 @@ fn keyboard(scan: u16, extended: bool, vk: u16, down: bool) -> Option<LRESULT> {
         }
     }
 
-    let hotkey = state.hotkey;
     let modifiers = state.modifiers;
     let held = |left: u16| modifiers & (1 << (left - 0xE0) | 1 << (left + 4 - 0xE0)) != 0;
-    if hid == hotkey.hid {
-        let matches = held(0xE0) == hotkey.ctrl
-            && held(0xE2) == hotkey.alt
-            && held(0xE1) == hotkey.shift
-            && held(0xE3) == hotkey.meta;
-        if down && matches {
-            state.hotkey_key_down = true;
+    if down {
+        let pressed = state.hotkeys.iter().find(|(h, _)| {
+            hid == h.hid
+                && held(0xE0) == h.ctrl
+                && held(0xE2) == h.alt
+                && held(0xE1) == h.shift
+                && held(0xE3) == h.meta
+        });
+        if let Some(id) = pressed.map(|(_, id)| id.clone()) {
+            let repeated = state.hotkey_key_down.replace(hid) == Some(hid);
             drop(state);
-            if let Some(d) = DELEGATE.get() {
-                d.hotkey();
+            if !repeated && let Some(d) = DELEGATE.get() {
+                d.hotkey(&id);
             }
             return SWALLOW;
         }
-        if !down && std::mem::take(&mut state.hotkey_key_down) {
-            return SWALLOW;
-        }
+    } else if state.hotkey_key_down == Some(hid) {
+        state.hotkey_key_down = None;
+        return SWALLOW;
     }
 
     let seen = state.seen_down.get_or_insert_with(HashSet::new);

@@ -9,9 +9,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// The paired computer.
-    pub peer_id: Option<String>,
-    pub peer_name: Option<String>,
+    /// The paired computers, in the order they were paired.
+    pub peers: Vec<PeerConfig>,
+    /// The first of them (with `hotkey`), where versions before 0.28 kept the only one: one
+    /// put back after a failed update still finds it.
+    peer_id: Option<String>,
+    peer_name: Option<String>,
     /// Paired remote controls (iPhone, iPad): id -> name.
     pub remotes: BTreeMap<String, String>,
     pub share_clipboard: bool,
@@ -29,12 +32,23 @@ pub struct Config {
     pub show_indicator: bool,
     /// New versions are installed without asking, when nobody is using this computer (Linux).
     pub auto_update: bool,
-    pub hotkey: HotkeyConfig,
+    hotkey: HotkeyConfig,
+}
+
+/// A paired computer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PeerConfig {
+    pub id: String,
+    pub name: Option<String>,
+    /// Switches to it and back.
+    pub hotkey: Option<HotkeyConfig>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Config {
+            peers: Vec::new(),
             peer_id: None,
             peer_name: None,
             remotes: BTreeMap::new(),
@@ -50,7 +64,7 @@ impl Default for Config {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotkeyConfig {
     pub ctrl: bool,
     pub alt: bool,
@@ -74,19 +88,64 @@ impl From<HotkeyConfig> for Hotkey {
 
 impl Config {
     pub fn load(dir: &Path) -> Config {
-        std::fs::read(dir.join("config.json"))
+        let mut config: Config = std::fs::read(dir.join("config.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if config.peers.is_empty()
+            && let Some(id) = config.peer_id.clone()
+        {
+            config.peers.push(PeerConfig { id, name: config.peer_name.clone(), hotkey: Some(config.hotkey) });
+        }
+        config
     }
 
-    pub fn save(&self, dir: &Path) {
+    pub fn peer(&self, id: &str) -> Option<&PeerConfig> {
+        self.peers.iter().find(|p| p.id == id)
+    }
+
+    pub fn peer_mut(&mut self, id: &str) -> Option<&mut PeerConfig> {
+        self.peers.iter_mut().find(|p| p.id == id)
+    }
+
+    /// Adds a computer (or renames it, if it is there), with the first shortcut left.
+    pub fn add_peer(&mut self, id: &str, name: &str) {
+        if let Some(peer) = self.peer_mut(id) {
+            peer.name = Some(name.into());
+            return;
+        }
+        let hotkey = shortcuts().into_iter().find(|h| self.peers.iter().all(|p| p.hotkey != Some(*h)));
+        self.peers.push(PeerConfig { id: id.into(), name: Some(name.into()), hotkey });
+    }
+
+    /// Gives a computer this shortcut (or none). Another one with the same loses it.
+    pub fn set_hotkey(&mut self, id: &str, hotkey: Option<HotkeyConfig>) {
+        for peer in &mut self.peers {
+            if peer.id == id {
+                peer.hotkey = hotkey;
+            } else if hotkey.is_some() && peer.hotkey == hotkey {
+                peer.hotkey = None;
+            }
+        }
+    }
+
+    pub fn save(&mut self, dir: &Path) {
+        let first = self.peers.first().cloned().unwrap_or_default();
+        self.peer_id = Some(first.id).filter(|id| !id.is_empty());
+        self.peer_name = first.name;
+        self.hotkey = first.hotkey.unwrap_or(self.hotkey);
         let result = std::fs::create_dir_all(dir)
             .and_then(|_| std::fs::write(dir.join("config.json"), serde_json::to_vec_pretty(self).unwrap_or_default()));
         if let Err(err) = result {
             tracing::warn!("saving settings: {err}");
         }
     }
+}
+
+/// The shortcuts to choose from: Ctrl+Alt with K, J, 1, 2, 3 and 4. (Any other can be written
+/// in config.json.)
+pub fn shortcuts() -> Vec<HotkeyConfig> {
+    [0x0E, 0x0D, 0x1E, 0x1F, 0x20, 0x21].map(|hid| Hotkey { hid, ..Hotkey::DEFAULT }.into()).into()
 }
 
 /// Settings and this machine's identity.
@@ -134,4 +193,56 @@ pub fn computer_name() -> String {
         std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string())
     };
     name.filter(|n| !n.is_empty()).unwrap_or_else(|| "PC".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kvm-config-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_only_computer_of_older_versions_is_kept() {
+        let dir = dir("old");
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"peer_id":"ab","peer_name":"Mac","hotkey":{"ctrl":true,"alt":false,"shift":true,"meta":false,"key":9}}"#,
+        )
+        .unwrap();
+        let mut config = Config::load(&dir);
+        let first = PeerConfig {
+            id: "ab".into(),
+            name: Some("Mac".into()),
+            hotkey: Some(HotkeyConfig { ctrl: true, alt: false, shift: true, meta: false, key: 9 }),
+        };
+        assert_eq!(config.peers, [first.clone()]);
+        config.add_peer("cd", "Mini");
+        config.save(&dir);
+        // An older version still finds the first; this one finds both.
+        let text = std::fs::read_to_string(dir.join("config.json")).unwrap();
+        assert!(text.contains(r#""peer_id": "ab""#), "{text}");
+        assert_eq!(Config::load(&dir).peers, [first, PeerConfig { id: "cd".into(), name: Some("Mini".into()), hotkey: Some(shortcuts()[0]) }]);
+        // The last one unpaired: nobody comes back.
+        config.peers.clear();
+        config.save(&dir);
+        assert!(Config::load(&dir).peers.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn each_computer_has_a_shortcut_of_its_own() {
+        let mut config = Config::default();
+        config.add_peer("a", "A");
+        config.add_peer("b", "B");
+        assert_eq!(config.peer("a").unwrap().hotkey, Some(Hotkey::DEFAULT.into()));
+        assert_ne!(config.peer("b").unwrap().hotkey, config.peer("a").unwrap().hotkey);
+        config.set_hotkey("b", Some(Hotkey::DEFAULT.into()));
+        assert_eq!(config.peer("a").unwrap().hotkey, None);
+        config.add_peer("a", "A2");
+        assert_eq!(config.peers.len(), 2);
+    }
 }
