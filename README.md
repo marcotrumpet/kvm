@@ -114,7 +114,8 @@ locks the pointer to the app, otherwise the iPad pointer points at the picture).
 > and its tests pass, on GitHub's machines (CI). The Linux app is also run for real, but only
 > in a test desktop (`desktop/linux/test/run.sh`: Xorg on a dummy graphics card, in Docker),
 > where typing, clicking, edges, the clipboard, sound, the screen and its layout are read
-> back. Not covered there, so unknown until tried on a PC: encoding on a graphics card, real
+> back; the iPhone app (in the simulator) paired with it, typed, clicked and fitted its
+> screen. Not covered there, so unknown until tried on a PC: encoding on a graphics card, real
 > monitors' scaling and extra screens, each desktop's own locking and shortcuts, turning the
 > display on, Wake-on-LAN. Reports and logs (tray menu > Show Log) are welcome.
 

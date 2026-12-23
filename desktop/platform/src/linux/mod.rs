@@ -149,6 +149,9 @@ pub mod ui {
     /// which panics when called from one of the app's tokio workers.
     static UPDATES: Mutex<Option<std::sync::mpsc::Sender<Box<dyn FnOnce(&mut Tray) + Send>>>> = Mutex::new(None);
 
+    /// The menu last set: the app sets the first one before there is a tray.
+    static MENU: Mutex<Vec<MenuEntry>> = Mutex::new(Vec::new());
+
     struct Tray {
         delegate: Arc<dyn Delegate>,
         menu: Vec<MenuEntry>,
@@ -214,7 +217,8 @@ pub mod ui {
     }
 
     pub fn set_menu(entries: Vec<MenuEntry>) {
-        update(|t| t.menu = entries);
+        *MENU.lock().unwrap() = entries;
+        update(|t| t.menu = MENU.lock().unwrap().clone());
     }
 
     pub fn set_tooltip(text: &str) {
@@ -239,7 +243,7 @@ pub mod ui {
         grab_hotkey(x, &hotkey);
         let _ = x.conn.randr_select_input(x.root, randr::NotifyMask::SCREEN_CHANGE | randr::NotifyMask::CRTC_CHANGE);
         let _ = x.conn.flush();
-        let tray = Tray { delegate: delegate.clone(), menu: vec![], tooltip: "KVM".into() };
+        let tray = Tray { delegate: delegate.clone(), menu: MENU.lock().unwrap().clone(), tooltip: "KVM".into() };
         // Started at sign-in, this may be here before the desktop's panel: the icon then
         // appears with it.
         match tray.assume_sni_available(true).spawn() {
@@ -252,6 +256,7 @@ pub mod ui {
                     }
                 });
                 *UPDATES.lock().unwrap() = Some(tx);
+                update(|t| t.menu = MENU.lock().unwrap().clone()); // set meanwhile
                 *TRAY.lock().unwrap() = Some(handle);
             }
             Err(err) => tracing::warn!("no tray: {err}"),

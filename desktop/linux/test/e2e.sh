@@ -44,6 +44,12 @@ ffmpeg -v error -y -i shown.h264 -update 1 shown.png
 check "picture" '[ "$(identify -format %wx%h shown.png)" = 1920x1080 ]'
 [ $failed = 0 ] || cat out
 
+# The tray menu, there from the start.
+item=$(dbus-send --session --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.ListNames |
+    grep -o 'org.kde.StatusNotifierItem[^"]*')
+check "tray menu" 'dbus-send --session --print-reply --dest=$item /MenuBar com.canonical.dbusmenu.GetLayout \
+    int32:0 int32:-1 array:string: | grep -q "Allow Pairing"'
+
 # Fitted while viewed, and as before afterwards, also after a crash.
 run 6 --view 10 --fit 2 --size 1194x834 & viewing=$!
 sleep 4
