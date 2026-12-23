@@ -1,5 +1,5 @@
 # Builds, signs and publishes a release that installed copies update to: the Mac app
-# (Sparkle), the Windows app (WinSparkle) and the Linux app (it checks appcast-linux.xml),
+# (Sparkle), the Windows app (WinSparkle) and the Linux app (its own updater, desktop/platform/src/linux/updater.rs),
 # from the same signing key.
 # Bump VERSION in macos/build.sh and push, then: Actions > Release > Run workflow, or
 #   gh workflow run release.yml -f notes="one item per line"

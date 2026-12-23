@@ -64,6 +64,8 @@ pub struct App {
     mac_keys: Mutex<MacKeys>,
     /// Counts display changes, to tell the peers once they settle.
     display_changes: AtomicU32,
+    /// When a file last went or came.
+    last_transfer: Mutex<Option<Instant>>,
 }
 
 /// This screen, going to a viewer, with what goes along with the picture.
@@ -155,6 +157,7 @@ impl App {
             clipboard_rx: Mutex::new(Some(clipboard_rx)),
             mac_keys: Mutex::default(),
             display_changes: AtomicU32::new(0),
+            last_transfer: Mutex::new(None),
         })
     }
 
@@ -240,6 +243,7 @@ impl App {
 
     /// A remote control's session: it only ever controls this computer.
     fn remote_event(&self, event: Event) {
+        self.note_transfer(&event);
         if self.screen_event(&event, true) {
             return;
         }
@@ -495,6 +499,27 @@ impl App {
         }
     }
 
+    fn note_transfer(&self, event: &Event) {
+        if matches!(event, Event::FileSendProgress { .. } | Event::FileReceiveProgress { .. } | Event::FileReceived { .. }) {
+            *self.last_transfer.lock().unwrap() = Some(Instant::now());
+        }
+    }
+
+    /// Someone would notice the app restarting for an update.
+    #[cfg(target_os = "linux")]
+    pub fn in_use(&self) -> bool {
+        let transferring = self.last_transfer.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(10));
+        let s = self.state.lock().unwrap();
+        let busy = s.mode != Mode::Local || s.remote_controlling.is_some() || s.pairing_until.is_some() || s.asking.is_some();
+        drop(s);
+        busy || transferring || self.sharing() || viewer::is_open()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn auto_update(&self) -> bool {
+        self.config.lock().unwrap().auto_update
+    }
+
     fn sharing(&self) -> bool {
         self.screen.lock().unwrap().is_some()
     }
@@ -626,6 +651,7 @@ impl App {
     // MARK: Core events
 
     fn event(&self, event: Event) {
+        self.note_transfer(&event);
         if self.screen_event(&event, false) {
             return;
         }
@@ -1067,7 +1093,7 @@ impl App {
     }
 
     /// Rebuilds the tray menu from the current state (and follows it with the microphone).
-    fn refresh(&self) {
+    pub fn refresh(&self) {
         self.update_microphone();
         self.update_indicator();
         let config = self.config.lock().unwrap().clone();
@@ -1173,6 +1199,9 @@ impl App {
         }
         if updater::available() {
             menu.push(MenuEntry::item("update", "Check for Updates…"));
+            if cfg!(target_os = "linux") {
+                menu.push(MenuEntry::check("auto-update", "Install Updates Automatically", config.auto_update));
+            }
         }
         menu.push(MenuEntry::item("log", "Show Log"));
         menu.push(MenuEntry::Separator);
@@ -1248,7 +1277,7 @@ impl Delegate for App {
                 self.set_pairing_mode(on);
             }
             "unpair" => self.unpair(),
-            "clipboard" | "swap" | "lock" | "view-only" | "microphone" | "indicator" => {
+            "clipboard" | "swap" | "lock" | "view-only" | "microphone" | "indicator" | "auto-update" => {
                 let mut config = self.config.lock().unwrap();
                 let setting = match id {
                     "clipboard" => &mut config.share_clipboard,
@@ -1256,10 +1285,13 @@ impl Delegate for App {
                     "view-only" => &mut config.view_only,
                     "microphone" => &mut config.send_microphone,
                     "indicator" => &mut config.show_indicator,
+                    "auto-update" => &mut config.auto_update,
                     _ => &mut config.lock_together,
                 };
                 *setting = !*setting;
                 config.save(&self.config_dir);
+                #[cfg(target_os = "linux")]
+                updater::set_automatic(config.auto_update);
                 drop(config);
                 self.refresh();
             }
@@ -1320,7 +1352,11 @@ impl Delegate for App {
                 }
             }
             "log" => open(&crate::config::log_dir().join("kvm.log")),
-            "quit" => ui::quit(),
+            "quit" => {
+                #[cfg(target_os = "linux")]
+                updater::dont_relaunch();
+                ui::quit()
+            }
             _ if id.starts_with("remove-remote:") => {
                 let removed = id.trim_start_matches("remove-remote:");
                 let mut config = self.config.lock().unwrap();

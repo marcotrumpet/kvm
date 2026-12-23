@@ -163,7 +163,14 @@ Linux: X11 sessions only for now (Wayland has no global input capture or injecti
 libei and portals). Unpack `KVM-linux-x86_64.tar.gz` and run `./install.sh` (installs to
 `~/.local/bin`, adds a menu entry and starts it at sign-in). The tray needs a
 StatusNotifierItem host (KDE, Xfce, GNOME with the AppIndicator extension); dialogs use
-zenity or kdialog. It checks daily for a new release and offers the download page.
+zenity or kdialog.
+
+It updates itself, from the same releases and signing key as the Mac app: once a day it looks
+for a new version, checks its signature, and restarts as that when nobody has been using the
+computer for half a minute. A version that doesn't start is undone and the one before put
+back. Install Updates Automatically (tray menu) turns this into a question; Check for
+Updates… installs right away. Versions up to 0.24.5 can't: install the next one by hand. It
+needs `curl` and `tar`; only the program is replaced, not the menu entry.
 
 Controlled from a Mac, iPhone or iPad, Linux does what a Mac does:
 

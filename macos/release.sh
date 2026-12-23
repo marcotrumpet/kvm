@@ -119,9 +119,22 @@ if [ "${PUBLISH:-1}" != 1 ]; then
     exit 0
 fi
 
+# Windows and Linux copies look for their feed in the latest release: until this one has their
+# build (or if it never does), it carries the feed of the release before, which points there.
+if [ "$ADD_ONLY" != 1 ]; then
+    BEFORE="$(gh release view --repo "$REPO" --json tagName -q .tagName 2>/dev/null || true)"
+    CARRIED="$(mktemp -d)"
+    for f in appcast-windows.xml:KVM-windows-setup.exe appcast-linux.xml:KVM-linux-x86_64.tar.gz; do
+        if [ -n "$BEFORE" ] && [ ! -f "$DIST/${f#*:}" ] \
+            && gh release download "$BEFORE" --repo "$REPO" --pattern "${f%%:*}" --dir "$CARRIED" 2>/dev/null; then
+            ASSETS+=("$CARRIED/${f%%:*}")
+        fi
+    done
+fi
+
 if [ "$ADD_ONLY" = 1 ]; then
     echo "==> Adding to GitHub release $TAG"
-    gh release upload "$TAG" "${ASSETS[@]}" --repo "$REPO"
+    gh release upload "$TAG" "${ASSETS[@]}" --repo "$REPO" --clobber # over the feeds carried along
     echo "==> Added to $TAG: ${ASSETS[*]##*/}"
     exit 0
 fi

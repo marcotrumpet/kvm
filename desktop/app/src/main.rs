@@ -15,20 +15,43 @@ use kvm_core::Node;
 use kvm_platform::{dialog, system_proxy, ui, updater};
 
 /// Updates: the same GitHub releases and signing key as the Mac app (see macos/release.sh).
-const FEED_URL: &str = if cfg!(windows) {
+/// KVM_UPDATE_FEED and KVM_UPDATE_KEY, when building, are for testing updates.
+const FEED_URL: &str = if let Some(url) = option_env!("KVM_UPDATE_FEED") {
+    url
+} else if cfg!(windows) {
     "https://github.com/marcotrumpet/kvm/releases/latest/download/appcast-windows.xml"
 } else {
     "https://github.com/marcotrumpet/kvm/releases/latest/download/appcast-linux.xml"
 };
-const UPDATE_PUBLIC_KEY: &str = "uTJI1jCYearLasko0mLDJI9aF2fec64AWr13pneHktA=";
+const UPDATE_PUBLIC_KEY: &str = match option_env!("KVM_UPDATE_KEY") {
+    Some(key) => key,
+    None => "uTJI1jCYearLasko0mLDJI9aF2fec64AWr13pneHktA=",
+};
 const VERSION: &str = match option_env!("KVM_VERSION") {
     Some(v) => v,
     None => "0.0.0-dev",
 };
 
+/// Says in the executable which version it is, for the Linux app's updater.
+#[cfg(target_os = "linux")]
+static VERSION_MARK: [u8; updater::VERSION_MARK.len() + VERSION.len() + 1] = {
+    let (mark, version) = (updater::VERSION_MARK.as_bytes(), VERSION.as_bytes());
+    let mut all = [b';'; updater::VERSION_MARK.len() + VERSION.len() + 1];
+    let mut i = 0;
+    while i < mark.len() + version.len() {
+        all[i] = if i < mark.len() { mark[i] } else { version[i - mark.len()] };
+        i += 1;
+    }
+    all
+};
+
 fn main() {
     if let Err(err) = run() {
         tracing::error!("{err:#}");
+        #[cfg(target_os = "linux")]
+        if updater::unproven() {
+            std::process::exit(1); // an update that doesn't work: it is undone
+        }
         dialog::tell("KVM", &format!("KVM couldn't start: {err:#}"));
     }
 }
@@ -44,7 +67,16 @@ fn run() -> Result<()> {
         .with_ansi(false)
         .with_writer(Mutex::new(log))
         .init();
+    #[cfg(target_os = "linux")]
+    {
+        std::hint::black_box(&VERSION_MARK);
+        if updater::watch() {
+            return Ok(());
+        }
+    }
 
+    #[cfg(target_os = "linux")]
+    let mut own_env: Vec<&str> = Vec::new();
     // Relay traffic through the system's web proxy, if there is one (see core's Node::bind).
     if std::env::var_os("HTTPS_PROXY").is_none() && std::env::var_os("HTTP_PROXY").is_none()
         && let Some(proxy) = system_proxy()
@@ -52,6 +84,8 @@ fn run() -> Result<()> {
         tracing::info!("using the system proxy {proxy}");
         // SAFETY: still single-threaded (no runtime yet).
         unsafe { std::env::set_var("HTTPS_PROXY", proxy) };
+        #[cfg(target_os = "linux")]
+        own_env.push("HTTPS_PROXY");
     }
 
     kvm_core::set_download_dir(config::downloads_dir());
@@ -64,14 +98,26 @@ fn run() -> Result<()> {
 
     let app = app::App::new(runtime.handle().clone(), node.clone(), config_dir);
     app.start();
+    #[cfg(target_os = "linux")]
+    {
+        let app = app.clone();
+        updater::set_automatic(app.auto_update());
+        updater::wait_while(move || app.in_use());
+    }
     if updater::start(FEED_URL, UPDATE_PUBLIC_KEY, VERSION, quit_for_update) {
         tracing::info!("checking for updates");
+        app.refresh(); // the menu has them now
     }
     #[cfg(unix)]
     runtime.spawn(quit_when_told());
     let result = ui::run(app.clone() as Arc<dyn kvm_platform::Delegate>, app.hotkey());
     app.shutdown();
     runtime.block_on(node.close());
+    #[cfg(target_os = "linux")]
+    if result.is_ok() {
+        updater::relaunch(&own_env);
+        updater::proven(); // ended in good order
+    }
     result
 }
 
@@ -91,6 +137,8 @@ async fn quit_when_told() {
         _ = hup.recv() => {}
     }
     tracing::info!("told to quit");
+    #[cfg(target_os = "linux")]
+    updater::dont_relaunch();
     ui::quit();
 }
 

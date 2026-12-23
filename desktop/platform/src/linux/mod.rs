@@ -17,6 +17,7 @@ pub mod mic;
 pub mod screen;
 #[cfg(feature = "opus")]
 pub mod sound;
+pub mod updater;
 pub mod viewer;
 
 pub use inject::Injector;
@@ -431,56 +432,5 @@ pub mod dialog {
             }
             _ => Vec::new(),
         }
-    }
-}
-
-/// Linux has no installer to update yet: a daily check of the release feed that says when a
-/// newer version is out and opens the download page.
-pub mod updater {
-    use std::process::Command;
-    use std::sync::OnceLock;
-    use std::time::Duration;
-
-    static FEED: OnceLock<(String, String)> = OnceLock::new();
-
-    pub fn start(feed_url: &str, _public_key: &str, version: &str, _on_quit: extern "C" fn()) -> bool {
-        let _ = FEED.set((feed_url.to_string(), version.to_string()));
-        std::thread::spawn(|| {
-            loop {
-                check(false);
-                std::thread::sleep(Duration::from_secs(24 * 3600));
-            }
-        });
-        true
-    }
-
-    pub fn available() -> bool {
-        FEED.get().is_some()
-    }
-
-    pub fn check_now() {
-        std::thread::spawn(|| check(true));
-    }
-
-    pub fn stop() {}
-
-    fn check(tell_if_current: bool) {
-        let Some((feed, current)) = FEED.get() else { return };
-        let Ok(out) = Command::new("curl").args(["-fsSL", "--max-time", "20", feed]).output() else { return };
-        let xml = String::from_utf8_lossy(&out.stdout);
-        let Some(latest) = xml.split("<sparkle:version>").nth(1).and_then(|s| s.split('<').next()) else { return };
-        if newer(latest, current) {
-            let text = format!("KVM {latest} is available (you have {current}). Open the download page?");
-            if super::dialog::ask("KVM", &text) {
-                let _ = Command::new("xdg-open").arg("https://github.com/marcotrumpet/kvm/releases/latest").spawn();
-            }
-        } else if tell_if_current {
-            super::dialog::tell("KVM", &format!("KVM {current} is the latest version."));
-        }
-    }
-
-    fn newer(a: &str, b: &str) -> bool {
-        let parse = |v: &str| v.split('.').map(|p| p.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
-        parse(a) > parse(b)
     }
 }

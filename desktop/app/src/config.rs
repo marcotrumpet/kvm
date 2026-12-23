@@ -27,6 +27,8 @@ pub struct Config {
     pub send_microphone: bool,
     /// A panel says who is using this computer, with a button to take it back (Linux).
     pub show_indicator: bool,
+    /// New versions are installed without asking, when nobody is using this computer (Linux).
+    pub auto_update: bool,
     pub hotkey: HotkeyConfig,
 }
 
@@ -42,6 +44,7 @@ impl Default for Config {
             view_only: false,
             send_microphone: false,
             show_indicator: true,
+            auto_update: true,
             hotkey: HotkeyConfig::from(Hotkey::DEFAULT),
         }
     }

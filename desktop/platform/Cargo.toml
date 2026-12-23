@@ -42,6 +42,8 @@ tracing = "0.1.44"
 opus = { version = "0.4", optional = true } # the microphone, for the Mac
 openh264 = { version = "=0.9.9", optional = true } # H.264 for sharing the screen (Linux has no system encoder)
 arboard = { version = "3.7", default-features = false, features = ["image-data"] }
+base64 = "0.22" # the signature of an update
+ed25519-dalek = "3" # and checking it
 fontdue = "0.9" # the text of the "is controlling this computer" panel
 ksni = { version = "0.3", features = ["blocking"] }
 libc = "0.2" # shared memory with the X server
