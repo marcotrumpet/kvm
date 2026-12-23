@@ -278,7 +278,8 @@ fn fit(conn: &RustConnection, screen: usize, saved: &mut Saved, w: u32, h: u32) 
     }
     ensure!(bounds.0 <= i16::MAX as i32 && bounds.1 <= i16::MAX as i32, "the desktop would be too big");
     let bounds = (bounds.0 as u16, bounds.1 as u16);
-    screen_size(conn, screen, saved, bounds.0.max(saved.screen.0), bounds.1.max(saved.screen.1))?;
+    let room = room(conn, screen, &saved.crtcs, (bounds.0.max(saved.screen.0), bounds.1.max(saved.screen.1)));
+    screen_size(conn, screen, saved, room.0, room.1)?;
     if let Err(err) = set_transform(conn, &new[main]) {
         tracing::info!("no display scaling here ({err}): trying a mode of that size");
         let output = new[main].outputs[0];
@@ -287,6 +288,17 @@ fn fit(conn: &RustConnection, screen: usize, saved: &mut Saved, w: u32, h: u32) 
         ensure!(new[main].rotation == u16::from(Rotation::ROTATE0), "the monitor is turned");
     }
     set_all(conn, screen, saved, &new, bounds.0, bounds.1)
+}
+
+/// At least `size`, and enough for the whole modes of the monitors that are on: X refuses a
+/// smaller desktop even when they are scaled down to fit one (as the desktop's own settings
+/// may have them).
+fn room(conn: &RustConnection, screen: usize, on: &[Crtc], size: (u16, u16)) -> (u16, u16) {
+    let past = |at: i16, len: u32| (at as i64 + len as i64).clamp(0, i16::MAX as i64) as u16;
+    on.iter().fold(size, |(w, h), c| {
+        let (mode_w, mode_h) = mode_size(conn, screen, c).unwrap_or((0, 0));
+        (w.max(past(c.x, mode_w)), h.max(past(c.y, mode_h)))
+    })
 }
 
 /// Sets the monitors, then the desktop to `width` x `height` around them. The desktop now
@@ -382,7 +394,9 @@ fn extend(conn: &RustConnection, screen: usize, saved: &mut Saved, w: u32, h: u3
     for (_, output, crtc, name) in spare {
         let tried = (|| -> Result<()> {
             let mode = make_mode(conn, screen, saved, output, w, h)?;
-            screen_size(conn, screen, saved, bounds.0 as u16, bounds.1 as u16)?;
+            let bounds = (bounds.0 as u16, bounds.1 as u16);
+            let room = room(conn, screen, &saved.crtcs, bounds);
+            screen_size(conn, screen, saved, room.0, room.1)?;
             set_crtc(conn, &Crtc {
                 id: crtc,
                 x: x as i16,
@@ -392,7 +406,11 @@ fn extend(conn: &RustConnection, screen: usize, saved: &mut Saved, w: u32, h: u3
                 outputs: vec![output],
                 transform: [ONE, 0, 0, 0, ONE, 0, 0, 0, ONE],
                 filter: String::new(),
-            })
+            })?;
+            if room != bounds {
+                set_all(conn, screen, saved, &saved.crtcs, bounds.0, bounds.1)?;
+            }
+            Ok(())
         })();
         match tried {
             Ok(()) => {
@@ -433,7 +451,9 @@ fn put_back(conn: &RustConnection, screen: usize, saved: &Saved) {
         }
         let now = conn.get_geometry(root)?.reply()?;
         let (w, h) = (saved.screen.0, saved.screen.1);
-        screen_size(conn, screen, saved, w.max(now.width), h.max(now.height))?;
+        let on = save(conn, screen).map(|s| s.crtcs).unwrap_or_default();
+        let room = room(conn, screen, &on, (w.max(now.width), h.max(now.height)));
+        screen_size(conn, screen, saved, room.0, room.1)?;
         for c in &saved.crtcs {
             // Drivers without transforms refuse even setting none.
             let _ = set_transform(conn, c);
@@ -444,7 +464,7 @@ fn put_back(conn: &RustConnection, screen: usize, saved: &Saved) {
         // Again only where it takes a smaller desktop.
         let on: Vec<Crtc> = save(conn, screen)?.crtcs;
         let kept: Vec<Crtc> = saved.crtcs.iter().filter(|c| on.iter().any(|o| o.id == c.id)).cloned().collect();
-        if (w, h) != (w.max(now.width), h.max(now.height)) {
+        if (w, h) != room {
             set_all(conn, screen, saved, &kept, w, h)?;
         }
         Ok(())
