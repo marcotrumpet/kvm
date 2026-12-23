@@ -5,10 +5,10 @@ over the internet. A menu bar app on macOS, a tray app on Windows and Linux (har
 tested on real machines so far, see below), plus an iPhone and iPad app that controls a computer.
 
 - **Switching**: a global shortcut, pushing the pointer past the side of the screen the other
-  computer is on (Mac to Mac, any number of displays), or hovering over its screen in the viewer.
-- **Several computers**: a Mac can be paired with more than one. Each gets its own shortcut
-  (or none) and its own side, so one Mac can be switched to with a shortcut and another from
-  its screen viewer. The others need nothing new: each just has this Mac as its other computer.
+  computer is on (from a Mac or Linux, any number of displays), or hovering over its screen in the viewer.
+- **Several computers**: a Mac or a Linux or Windows computer can be paired with more than one. Each gets its own shortcut
+  (or none) and its own side, so one can be switched to with a shortcut and another from
+  its screen viewer. The others need nothing new: each just has this one as its other computer.
 - **Direct connections** via [iroh](https://github.com/n0-computer/iroh) (QUIC, hole punching,
   relay fallback). No account or server of its own; local discovery by mDNS.
 - **Input**: relative mouse, keys as USB HID usages, media and Mac system keys, mouse wheel
@@ -23,7 +23,7 @@ tested on real machines so far, see below), plus an iPhone and iPad app that con
   Screen): a quarter of the pixels, same layout.
 - **Microphone**: the controlling computer's, iPhone's or iPad's microphone becomes "KVM
   Microphone" on the controlled Mac, for calls there (a small Core Audio driver).
-- **Lock and wake**: locking either Mac locks both; switching to a sleeping Mac wakes it
+- **Lock and wake**: locking either Mac locks both; switching to a sleeping computer wakes it
   (Wake-on-LAN, same network).
 - **After a restart**: with "Control this Mac at the login window" on (Settings, needs the admin
   password once), a paired computer can see a Mac's login window and type the password, before
@@ -124,14 +124,16 @@ locks the pointer to the app, otherwise the iPad pointer points at the picture).
 
 A tray app that pairs with a Mac as its other computer: share mouse and keyboard both ways
 (Ctrl+Alt+K switches, like the Mac's shortcut), and the clipboard: text, and files copied in
-Finder or Explorer (sent ahead up to 500 MB, then pasted like local ones). The Mac's Command
+Finder or Explorer (sent ahead up to 500 MB, or the limit set under Send Copied Files in the
+tray menu, then pasted like local ones). The Mac's Command
 keys act as Ctrl on Windows (and Ctrl as Command the other way), so shortcuts stay under
 the same fingers; the tray menu turns that off. The iPhone and iPad app can control it too
 (mouse, keyboard, typed text). On Linux: iPhone and iPad > Pair With a Code to Scan in the
 tray menu, then scan it with the Camera. Or Allow Pairing in the tray menu, then in the app tap
 + > Enter Computer ID with the ID from Pair Over the Internet > Copy This Computer's ID;
 paired ones are listed (and removed) under iPhone and iPad. Files: Send Files in the tray
-menu (or from the Mac's menu bar icon to this computer); they arrive in Downloads. Locking
+menu (or from the Mac's menu bar icon to this computer); they arrive in Downloads, or on
+Linux in the folder chosen under Received Files. Locking
 either computer locks both (the tray menu turns it off). The Mac's screen viewer and
 the iPhone/iPad app can show the Windows screen (DXGI capture, Media Foundation H.264 on the
 GPU's encoder when there is one, else in software; `KVM_SOFTWARE_ENCODER=1` forces software; every
@@ -190,6 +192,22 @@ Controlled from a Mac, iPhone or iPad, Linux does what a Mac does:
   turn on Wake-on-LAN in its BIOS and on its network card (`sudo ethtool -s <card> wol g`);
   it needs a cable, as a rule.
 
+Controlling other computers, Linux does what a Mac does too (tested between two test desktops;
+on the real PC the viewer and the shortcut, not yet a real mouse or touchpad):
+
+- **Several computers**: each has its own part of the tray menu, with its shortcut and the side
+  of this desktop it is on (Move the Pointer Across).
+- **Mouse**: raw motion and smooth scrolling, through XInput2.
+- **Viewer**: View Its Screen shows it with its sound, and its pointer drawn here, without
+  waiting for the network. Click the picture to control it there (or just move into it: Screen
+  Viewer > Take Control When the Pointer Comes In), and push the pointer out of the picture, or
+  use the shortcut, to come back. F11 is full screen; files dropped on the window are sent.
+  Quality, that desktop resized to the window, its text size, HEVC (decoded on the processor,
+  so off at first) and sound are in the tray menu too, under Screen Viewer; which of its
+  displays is under its own name.
+- **Waking**: switching to a computer that is asleep wakes it, on the same network, once it has
+  been connected.
+
 The picture is encoded on the graphics card through the system's FFmpeg (NVENC on NVIDIA,
 VA-API on Intel and AMD), else on the processor with FFmpeg's x264, else with Cisco's
 OpenH264, several times slower. The log says which; `KVM_ENCODER=nvenc`, `vaapi`, `x264` or
@@ -209,7 +227,8 @@ wrong pictures for the Mac's stream, whose low-latency mode uses long-term refer
 Locally: `cargo run -p kvm-desktop`. `desktop/linux/package.sh` builds the x86_64 Linux package
 into `dist/` from any machine with Docker, and `desktop/linux/test/run.sh` runs the tests that
 need a desktop (`desktop/linux/test/run.sh desktop/linux/test/e2e.sh`: the app itself, driven
-by `kvm-cli`).
+by `kvm-cli`; `control.sh`: the app controlling two of them; `viewer.sh`: two apps, one viewing
+the other).
 
 ## Testing without the app
 
