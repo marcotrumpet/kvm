@@ -2,10 +2,12 @@
 //! says something was drawn (only the rows that were), on a connection of its own, with the pointer (XFixes) drawn in
 //! unless the viewer draws it; scaled to NV12, encoded with what the
 //! system has ([`crate::ff_encoder`]) or OpenH264 ([`crate::h264`]), then packaged for the viewers.
+//! Encoding has a thread of its own, so the next picture is copied meanwhile.
 //! Unchanged pictures aren't encoded again. Same interface as the Windows host.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -177,6 +179,48 @@ impl Encoder {
     }
 }
 
+/// What the encoder's thread gives back: a picture it is done with, and how long that took.
+type Done = (Vec<u8>, Duration);
+
+/// Encodes the pictures (NV12, whether a keyframe is asked for) that come, until no more do.
+fn encode(
+    shared: &Shared,
+    sink: &mut FrameSink,
+    mut encoder: Encoder,
+    (width, height, fps): (u32, u32, u32),
+    pictures: Receiver<(Vec<u8>, bool)>,
+    done: Sender<Done>,
+) -> anyhow::Result<()> {
+    let mut packager = H264Packager::default();
+    let mut kbps = 0;
+    while let Ok((nv12, keyframe)) = pictures.recv() {
+        let started = Instant::now();
+        let wanted = shared.bitrate_kbps.load(Ordering::Acquire);
+        if wanted != kbps {
+            kbps = wanted;
+            encoder.set_bitrate(kbps);
+        }
+        match encoder.encode(&nv12, keyframe) {
+            Ok(Some((annex_b, key))) => {
+                if let Some(payload) = packager.package(&annex_b, key)
+                    && !sink(payload, key)
+                {
+                    shared.keyframe.store(true, Ordering::Release); // the viewer missed one
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                // The graphics card gave up (suspended, out of memory): do without.
+                tracing::warn!("{} stopped working: {err}; using OpenH264", encoder.name());
+                encoder = Encoder::OpenH264(SoftwareEncoder::new(width, height, fps, kbps.min(SOFTWARE_KBPS))?);
+                shared.keyframe.store(true, Ordering::Release);
+            }
+        }
+        let _ = done.send((nv12, started.elapsed()));
+    }
+    Ok(())
+}
+
 /// Copies a monitor's picture out of the X server, through shared memory when it can.
 struct Grabber<'a> {
     conn: &'a RustConnection,
@@ -329,15 +373,7 @@ fn share(shared: &Shared, sink: &mut FrameSink, ready: &ReadyCheck, layout: &mut
     let (src_w, src_h) = (shown.width, shown.height);
     let (width, height) = fit(src_w, src_h, params.max_width, params.max_height);
     let fps = params.fps.clamp(1, 60) as u32;
-    let mut kbps = shared.bitrate_kbps.load(Ordering::Acquire);
-    let mut encoder = Encoder::new(width, height, fps, kbps)?;
-    tracing::info!(
-        "sharing {} ({src_w}x{src_h}) as {width}x{height} @ {fps} fps, {kbps} kbit/s, {}",
-        shown.name,
-        encoder.name()
-    );
     let mut grabber = Grabber::new(&conn, root, shown.clone());
-    let mut packager = H264Packager::default();
     let mut nv12 = Nv12Picture::new(src_w, src_h, width, height);
     // Where the pointer was drawn into the picture: copied anew to take it out again.
     let mut under_pointer: Option<Rectangle> = None;
@@ -347,96 +383,110 @@ fn share(shared: &Shared, sink: &mut FrameSink, ready: &ReadyCheck, layout: &mut
     let mut drawn = true;
     let mut pointer = None;
     let mut times = Times::default();
-    loop {
-        let started = Instant::now();
-        if shared.stop.load(Ordering::Acquire) || *shared.params.lock().unwrap() != params {
-            return Ok(());
-        }
-        while let Some(event) = conn.poll_for_event()? {
-            match event {
-                Event::DamageNotify(_) => drawn = true,
-                Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) if find(&conn)? != shown => {
-                    return Ok(()); // start over with the new size or place
+    let (pictures, to_encode) = channel();
+    let (give_back, done) = channel::<Done>();
+    let mut free = Some((Vec::new(), Duration::ZERO));
+    let _ = give_back.send((Vec::new(), Duration::ZERO));
+    let name = &shown.name;
+    std::thread::scope(|scope| {
+        let encoder = std::thread::Builder::new().name("encoder".into()).spawn_scoped(scope, move || {
+            let kbps = shared.bitrate_kbps.load(Ordering::Acquire);
+            let encoder = Encoder::new(width, height, fps, kbps)?;
+            tracing::info!(
+                "sharing {name} ({src_w}x{src_h}) as {width}x{height} @ {fps} fps, {kbps} kbit/s, {}",
+                encoder.name()
+            );
+            encode(shared, sink, encoder, (width, height, fps), to_encode, give_back)
+        })?;
+        let mut copy = || -> anyhow::Result<()> {
+            loop {
+                let started = Instant::now();
+                if shared.stop.load(Ordering::Acquire) || *shared.params.lock().unwrap() != params {
+                    return Ok(());
                 }
-                _ => {}
-            }
-        }
-        // Someone is watching: the display stays on.
-        if woken.is_none_or(|t| t.elapsed() >= KEEP_AWAKE) {
-            woken = Some(started);
-            let _ = super::presence::wake(&conn);
-        }
-        let wanted = shared.bitrate_kbps.load(Ordering::Acquire);
-        if wanted != kbps {
-            kbps = wanted;
-            encoder.set_bitrate(kbps);
-        }
-        let mut cursor = None;
-        if params.draw_cursor && has_cursor {
-            let p = conn.query_pointer(root)?.reply()?;
-            let image = conn.xfixes_get_cursor_image()?.reply()?;
-            let now = Some((p.root_x, p.root_y, image.cursor_serial));
-            drawn |= pointer != now;
-            pointer = now;
-            cursor = Some(image);
-        }
-        // All of it now and then, whatever Damage says.
-        let whole = damage.is_none()
-            || shared.keyframe.load(Ordering::Acquire)
-            || looked.is_none_or(|t| t.elapsed() >= LOOK_ANYWAY);
-        if (drawn || whole) && ready() {
-            let mut touched = Vec::new();
-            if let Some((damage, parts)) = damage {
-                // Takes what was drawn so far; the next change is reported again.
-                conn.damage_subtract(damage, x11rb::NONE, parts)?;
-                touched = xfixes::fetch_region(&conn, parts)?.reply()?.rectangles;
-            }
-            drawn = false;
-            touched.extend(under_pointer.take());
-            under_pointer = cursor.as_ref().map(|c| Rectangle {
-                x: c.x - c.xhot as i16,
-                y: c.y - c.yhot as i16,
-                width: c.width,
-                height: c.height,
-            });
-            let mut rows = rows_of(&touched, &shown);
-            if whole {
-                looked = Some(started);
-                rows = vec![0..src_h as usize];
-            }
-            let picture = grabber.grab(&rows)?;
-            let grabbed = Instant::now();
-            if let Some(cursor) = &cursor {
-                draw_cursor(picture, src_w, src_h, &shown, cursor);
-            }
-            let keyframe = shared.keyframe.swap(false, Ordering::AcqRel);
-            rows.extend(rows_of(under_pointer.as_slice(), &shown));
-            if nv12.update(picture, &rows, keyframe) || keyframe {
-                let converted = Instant::now();
-                let encoded = encoder.encode(nv12.nv12(), keyframe);
-                times.add(grabbed - started, converted - grabbed, converted.elapsed());
-                match encoded {
-                    Ok(Some((annex_b, key))) => {
-                        if let Some(payload) = packager.package(&annex_b, key)
-                            && !sink(payload, key)
-                        {
-                            shared.keyframe.store(true, Ordering::Release); // the viewer missed one
+                while let Some(event) = conn.poll_for_event()? {
+                    match event {
+                        Event::DamageNotify(_) => drawn = true,
+                        Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) if find(&conn)? != shown => {
+                            return Ok(()); // start over with the new size or place
+                        }
+                        _ => {}
+                    }
+                }
+                // Someone is watching: the display stays on.
+                if woken.is_none_or(|t| t.elapsed() >= KEEP_AWAKE) {
+                    woken = Some(started);
+                    let _ = super::presence::wake(&conn);
+                }
+                let mut cursor = None;
+                if params.draw_cursor && has_cursor {
+                    let p = conn.query_pointer(root)?.reply()?;
+                    let image = conn.xfixes_get_cursor_image()?.reply()?;
+                    let now = Some((p.root_x, p.root_y, image.cursor_serial));
+                    drawn |= pointer != now;
+                    pointer = now;
+                    cursor = Some(image);
+                }
+                // All of it now and then, whatever Damage says.
+                let whole = damage.is_none()
+                    || shared.keyframe.load(Ordering::Acquire)
+                    || looked.is_none_or(|t| t.elapsed() >= LOOK_ANYWAY);
+                if (drawn || whole) && ready() {
+                    // Before copying, so that a picture never waits long: two go around, one being
+                    // encoded while the next is made.
+                    if free.is_none() {
+                        match done.recv() {
+                            Ok(back) => free = Some(back),
+                            Err(_) => return Ok(()),
                         }
                     }
-                    Ok(None) => {}
-                    Err(err) => {
-                        // The graphics card gave up (suspended, out of memory): do without.
-                        tracing::warn!("{} stopped working: {err}; using OpenH264", encoder.name());
-                        encoder = Encoder::OpenH264(SoftwareEncoder::new(width, height, fps, kbps.min(SOFTWARE_KBPS))?);
-                        shared.keyframe.store(true, Ordering::Release);
+                    let copying = Instant::now();
+                    let mut touched = Vec::new();
+                    if let Some((damage, parts)) = damage {
+                        // Takes what was drawn so far; the next change is reported again.
+                        conn.damage_subtract(damage, x11rb::NONE, parts)?;
+                        touched = xfixes::fetch_region(&conn, parts)?.reply()?.rectangles;
+                    }
+                    drawn = false;
+                    touched.extend(under_pointer.take());
+                    under_pointer = cursor.as_ref().map(|c| Rectangle {
+                        x: c.x - c.xhot as i16,
+                        y: c.y - c.yhot as i16,
+                        width: c.width,
+                        height: c.height,
+                    });
+                    let mut rows = rows_of(&touched, &shown);
+                    if whole {
+                        looked = Some(started);
+                        rows = vec![0..src_h as usize];
+                    }
+                    let picture = grabber.grab(&rows)?;
+                    let grabbed = Instant::now();
+                    if let Some(cursor) = &cursor {
+                        draw_cursor(picture, src_w, src_h, &shown, cursor);
+                    }
+                    let keyframe = shared.keyframe.swap(false, Ordering::AcqRel);
+                    rows.extend(rows_of(under_pointer.as_slice(), &shown));
+                    if nv12.update(picture, &rows, keyframe) || keyframe {
+                        let (mut buffer, encoding) = free.take().expect("just had one");
+                        buffer.clear();
+                        buffer.extend_from_slice(nv12.nv12());
+                        times.add(grabbed - copying, grabbed.elapsed(), encoding);
+                        if pictures.send((buffer, keyframe)).is_err() {
+                            return Ok(()); // why is for the encoder to say
+                        }
                     }
                 }
+                if let Some(rest) = interval.checked_sub(started.elapsed()) {
+                    std::thread::sleep(rest);
+                }
             }
-        }
-        if let Some(rest) = interval.checked_sub(started.elapsed()) {
-            std::thread::sleep(rest);
-        }
-    }
+        };
+        let copied = copy();
+        drop(pictures); // ends the encoder
+        let encoded = encoder.join().unwrap_or_else(|_| Err(anyhow::anyhow!("the encoder crashed")));
+        copied.and(encoded)
+    })
 }
 
 /// Draws XFixes' pointer image (premultiplied ARGB) over the monitor's picture.
