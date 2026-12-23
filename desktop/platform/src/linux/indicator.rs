@@ -75,10 +75,7 @@ fn run(mut notices: Vec<Notice>, mut act: OnTakeBack, updates: &Receiver<(Vec<No
         return Ok(());
     }
     let (conn, screen) = RustConnection::connect(None)?;
-    let scale = x11rb::resource_manager::new_from_default(&conn)
-        .ok()
-        .and_then(|db| db.get_value::<f32>("Xft.dpi", "").ok().flatten())
-        .map_or(1.0, |dpi| (dpi / 96.0).clamp(1.0, 4.0));
+    let scale = scale(&conn);
     let font = font()?;
     let gc = conn.generate_id()?;
     conn.create_gc(gc, conn.setup().roots[screen].root, &CreateGCAux::new())?;
@@ -133,8 +130,16 @@ fn run(mut notices: Vec<Notice>, mut act: OnTakeBack, updates: &Receiver<(Vec<No
     }
 }
 
+/// How much larger than usual the desktop draws things.
+pub(super) fn scale(conn: &RustConnection) -> f32 {
+    x11rb::resource_manager::new_from_default(conn)
+        .ok()
+        .and_then(|db| db.get_value::<f32>("Xft.dpi", "").ok().flatten())
+        .map_or(1.0, |dpi| (dpi / 96.0).clamp(1.0, 4.0))
+}
+
 /// The desktop's sans-serif font (fontconfig finds it).
-fn font() -> Result<Font> {
+pub(super) fn font() -> Result<Font> {
     let out = std::process::Command::new("fc-match")
         .args(["-f", "%{file}\n%{index}", "sans-serif:medium"])
         .output()
@@ -147,15 +152,15 @@ fn font() -> Result<Font> {
     Font::from_bytes(bytes, FontSettings { collection_index, ..Default::default() }).map_err(|err| anyhow::anyhow!("{err}"))
 }
 
-fn width(font: &Font, text: &str, px: f32) -> f32 {
+pub(super) fn width(font: &Font, text: &str, px: f32) -> f32 {
     text.chars().map(|c| font.metrics(c, px).advance_width).sum()
 }
 
 /// BGRX pixels.
-struct Canvas {
-    w: usize,
-    h: usize,
-    data: Vec<u8>,
+pub(super) struct Canvas {
+    pub w: usize,
+    pub h: usize,
+    pub data: Vec<u8>,
 }
 
 impl Canvas {
@@ -170,7 +175,7 @@ impl Canvas {
         }
     }
 
-    fn rect(&mut self, l: i32, t: i32, r: i32, b: i32, color: [u8; 3]) {
+    pub fn rect(&mut self, l: i32, t: i32, r: i32, b: i32, color: [u8; 3]) {
         for y in t..b {
             for x in l..r {
                 self.blend(x, y, color, 255);
@@ -187,7 +192,7 @@ impl Canvas {
         }
     }
 
-    fn text(&mut self, font: &Font, text: &str, px: f32, x: f32, baseline: f32, color: [u8; 3]) {
+    pub fn text(&mut self, font: &Font, text: &str, px: f32, x: f32, baseline: f32, color: [u8; 3]) {
         let mut pen = x;
         for c in text.chars() {
             let (m, coverage) = font.rasterize(c, px);

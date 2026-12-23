@@ -236,7 +236,7 @@ same code. Askers also offer `kvm-pair/1`, the earlier protocol (its code came f
 alone): a machine that picks it has an older KVM, and pairing stops there. Names from the
 network are shown without control characters or text direction overrides, at most 64
 characters. A remote control is added to the computer's list of remote
-controls instead of replacing its paired peer. The Mac's Settings show a QR code with
+controls instead of replacing its paired peer. The Mac's Settings and the Linux tray menu show a QR code with
 `kvm://pair?id=<id>&name=<name>`, which the iOS app (or the Camera) opens to request pairing.
 iOS has no mDNS (it needs a multicast entitlement), so remote controls reach computers by id
 through iroh's DNS address lookup and relays, then hole-punch to a direct path.

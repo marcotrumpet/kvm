@@ -797,6 +797,8 @@ impl App {
                 self.refresh();
             }
             NodeEvent::PairRequest { id, name, code, remote } => {
+                #[cfg(target_os = "linux")]
+                kvm_platform::qr::close(); // scanned: the question comes instead
                 if remote {
                     let app = self.clone();
                     std::thread::spawn(move || {
@@ -891,6 +893,10 @@ impl App {
         let _rt = self.rt.enter();
         self.node.set_discoverable(on);
         self.state.lock().unwrap().pairing_until = on.then(|| Instant::now() + PAIRING_WINDOW);
+        #[cfg(target_os = "linux")]
+        if !on {
+            kvm_platform::qr::close();
+        }
         self.refresh();
     }
 
@@ -1154,12 +1160,14 @@ impl App {
         if config.peer_id.is_some() {
             menu.push(MenuEntry::item("unpair", format!("Unpair {peer}")));
         }
-        let mut remotes: Vec<MenuEntry> = config
-            .remotes
-            .iter()
-            .map(|(id, name)| MenuEntry::item(&format!("remove-remote:{id}"), format!("Remove {name}")))
-            .collect();
-        if remotes.is_empty() {
+        let mut remotes = Vec::new();
+        if cfg!(target_os = "linux") {
+            remotes.push(MenuEntry::item("show-code", "Pair With a Code to Scan…"));
+        }
+        for (id, name) in &config.remotes {
+            remotes.push(MenuEntry::item(&format!("remove-remote:{id}"), format!("Remove {name}")));
+        }
+        if config.remotes.is_empty() && !cfg!(target_os = "linux") {
             remotes.push(MenuEntry::disabled("None: Allow Pairing here, then on the iPhone or iPad"));
             remotes.push(MenuEntry::disabled("tap + > Enter Computer ID (Copy This Computer's ID)"));
         }
@@ -1221,6 +1229,20 @@ impl App {
     }
 }
 
+/// What the code to scan holds (docs/protocol.md), as the Mac shows it.
+#[cfg(any(target_os = "linux", test))]
+fn pairing_link(id: &str, name: &str) -> String {
+    let mut link = format!("kvm://pair?id={id}&name=");
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            link.push(b as char);
+        } else {
+            link.push_str(&format!("%{b:02X}"));
+        }
+    }
+    link
+}
+
 impl Delegate for App {
     fn input(&self, input: Input) {
         if self.mode() != Mode::Controlling {
@@ -1275,6 +1297,16 @@ impl Delegate for App {
             "pairing" => {
                 let on = self.state.lock().unwrap().pairing_until.is_none();
                 self.set_pairing_mode(on);
+            }
+            #[cfg(target_os = "linux")]
+            "show-code" => {
+                self.set_pairing_mode(true);
+                let name = crate::config::computer_name();
+                kvm_platform::qr::show(&pairing_link(&self.node.id().to_string(), &name), "Pair an iPhone or iPad", &[
+                    "Scan this with the Camera, or in the KVM app tap +",
+                    "and Scan Pairing Code. Then allow it on this computer.",
+                    "The code works for 2 minutes.",
+                ]);
             }
             "unpair" => self.unpair(),
             "clipboard" | "swap" | "lock" | "view-only" | "microphone" | "indicator" | "auto-update" => {
@@ -1425,5 +1457,13 @@ fn open(path: &std::path::Path) {
     };
     if let Err(err) = result {
         warn!("opening {}: {err}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_code_to_scan_survives_any_name() {
+        assert_eq!(super::pairing_link("ab12", "Studio di Zoë & co"), "kvm://pair?id=ab12&name=Studio%20di%20Zo%C3%AB%20%26%20co");
     }
 }

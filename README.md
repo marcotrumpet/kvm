@@ -127,7 +127,8 @@ A tray app that pairs with a Mac as its other computer: share mouse and keyboard
 Finder or Explorer (sent ahead up to 500 MB, then pasted like local ones). The Mac's Command
 keys act as Ctrl on Windows (and Ctrl as Command the other way), so shortcuts stay under
 the same fingers; the tray menu turns that off. The iPhone and iPad app can control it too
-(mouse, keyboard, typed text): Allow Pairing in the tray menu, then in the app tap
+(mouse, keyboard, typed text). On Linux: iPhone and iPad > Pair With a Code to Scan in the
+tray menu, then scan it with the Camera. Or Allow Pairing in the tray menu, then in the app tap
 + > Enter Computer ID with the ID from Pair Over the Internet > Copy This Computer's ID;
 paired ones are listed (and removed) under iPhone and iPad. Files: Send Files in the tray
 menu (or from the Mac's menu bar icon to this computer); they arrive in Downloads. Locking

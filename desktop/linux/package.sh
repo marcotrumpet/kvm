@@ -1,8 +1,9 @@
 #!/bin/sh
 # Makes dist/KVM-linux-x86_64.tar.gz for trying on a PC, without a release.
+# KVM_VERSION: another version than macos/build.sh's (a lower one updates itself to the release).
 set -eu
 cd "$(dirname "$0")/../.."
-version=$(sed -n 's/^VERSION="${VERSION:-\(.*\)}"$/\1/p' macos/build.sh)
+version=${KVM_VERSION:-$(sed -n 's/^VERSION="${VERSION:-\(.*\)}"$/\1/p' macos/build.sh)}
 docker build -q -t kvm-linux-package -f desktop/linux/package.Dockerfile desktop/linux >/dev/null
 mkdir -p dist
 docker run --rm --init -v "$PWD:/src:ro" -v "$PWD/dist:/dist" -v kvm-package-target:/target -v kvm-cargo:/root/.cargo/registry \

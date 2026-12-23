@@ -11,6 +11,7 @@ mod keymap;
 pub mod layout;
 pub mod monitors;
 pub mod presence;
+pub mod qr;
 #[cfg_attr(not(feature = "opus"), allow(dead_code))] // capture is only used with libopus
 pub mod mic;
 #[cfg(feature = "h264")]

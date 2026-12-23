@@ -138,7 +138,7 @@ pub use windows::{Injector, capture, clipboard, dialog, screen, system_proxy, ui
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{Injector, capture, clipboard, cursor::CursorSource, dialog, indicator, presence, system_proxy, ui, updater, viewer};
+pub use linux::{Injector, capture, clipboard, cursor::CursorSource, dialog, indicator, presence, qr, system_proxy, ui, updater, viewer};
 #[cfg(all(target_os = "linux", feature = "h264"))]
 pub use linux::screen;
 #[cfg(all(target_os = "linux", not(feature = "h264")))]

@@ -24,7 +24,13 @@ before=$(layout)
 start
 LC_ALL=C.UTF-8 xterm -u8 -e 'stty -echo -icanon min 1; exec cat > /tmp/typed' & term=$!
 sleep 1
-(sleep 3; xclip -o -selection clipboard > pasted; xdotool search --name 'KVM indicator' > panels) &
+rm -f pasted panels; touch pasted
+# As soon as there is something, whenever the connection is made.
+(for _ in $(seq 40); do
+    [ -s panels ] || xdotool search --name 'KVM indicator' > panels
+    [ -s pasted ] || xclip -o -selection clipboard 2>/dev/null | grep "dal Mac" > pasted
+    sleep 0.25
+done) &
 ffmpeg -v error -re -f lavfi -i sine=frequency=440:duration=60 -ac 2 -f pulse kvm-test & tone=$!
 (sleep 6; printf 'dal pc' | xclip -selection clipboard >/dev/null 2>&1) &
 run 12 --view 9 --clip "dal Mac €" --audio --cursor --save /tmp/shown.h264 \
@@ -50,20 +56,32 @@ item=$(dbus-send --session --print-reply --dest=org.freedesktop.DBus / org.freed
 check "tray menu" 'dbus-send --session --print-reply --dest=$item /MenuBar com.canonical.dbusmenu.GetLayout \
     int32:0 int32:-1 array:string: | grep -q "Allow Pairing"'
 
+# The code to scan, read off the screen: the link the iPhone app opens.
+item_id=$(dbus-send --session --print-reply --dest=$item /MenuBar com.canonical.dbusmenu.GetLayout \
+    int32:0 int32:-1 array:string: | grep -B40 "Code to Scan" | grep '^ *int32' | tail -1 | grep -o '[0-9]*$')
+dbus-send --session --print-reply --dest=$item /MenuBar com.canonical.dbusmenu.Event \
+    int32:$item_id string:clicked variant:int32:0 uint32:0 >/dev/null
+sleep 2; import -window root code.png
+check "code to scan" 'zbarimg -q --raw code.png | grep -q "^kvm://pair?id=$host&name=$(cat /etc/hostname)$"'
+xdotool search --name "KVM pairing code" windowactivate --sync key Escape; sleep 1
+check "closed with Escape" '! xdotool search --name "KVM pairing code" >/dev/null'
+
+# Until the viewer is connected and the desktop is as it asked.
+fitted() { for _ in $(seq 60); do [ "$(layout)" = "$before" ] || break; sleep 0.25; done; sleep 0.5; }
 # Fitted while viewed, and as before afterwards, also after a crash.
-run 6 --view 10 --fit 2 --size 1194x834 & viewing=$!
-sleep 4
+run 20 --view 6 --fit 2 --size 1194x834 & viewing=$!
+fitted
 check "desktop fitted" '[ "$(layout)" != "$before" ]'
 wait $viewing; sleep 1
 check "desktop put back" '[ "$(layout)" = "$before" ]'
-run 6 --view 10 --fit 2 --size 1194x834 & viewing=$!
-sleep 4
+run 20 --view 6 --fit 2 --size 1194x834 & viewing=$!
+fitted
 kill -9 $app; wait $viewing
 check "still fitted after a crash" '[ "$(layout)" != "$before" ]'
 start
 check "put back at the next start" '[ "$(layout)" = "$before" ]'
-run 6 --view 10 --fit 2 --size 1194x834 & viewing=$!
-sleep 4
+run 20 --view 6 --fit 2 --size 1194x834 & viewing=$!
+fitted
 check "fitted again" '[ "$(layout)" != "$before" ]'
 kill $app; wait $app
 check "put back when told to quit" '[ "$(layout)" = "$before" ]'

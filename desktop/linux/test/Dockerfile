@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     openbox dbus dbus-x11 pulseaudio pulseaudio-utils ffmpeg imagemagick procps python3 \
     libx11-6 fonts-dejavu-core fontconfig xauth
 RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+RUN apt-get install -y --no-install-recommends zbar-tools
 ENV PATH=/root/.cargo/bin:$PATH CARGO_TARGET_DIR=/target DISPLAY=:7
 COPY xorg.conf desktop.sh /opt/
 WORKDIR /src
