@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use kvm_core::EndpointId;
+use kvm_platform::edges::Side;
 use kvm_platform::viewer;
-use kvm_platform::{Copied, Hotkey, MenuEntry, dialog, microphone, ui, updater};
+use kvm_platform::{Copied, Hotkey, MenuEntry, capture, dialog, microphone, ui, updater};
 use tracing::info;
 
 use crate::app::{App, ClipboardIn, Mode, Peer, PeerState, TAKE_BACK, TAKE_BACK_REMOTE, Viewer, open};
@@ -176,6 +177,20 @@ impl App {
         }
         keys.push(MenuEntry::check(&format!("shortcut:{id}:none"), "None", current.is_none()));
         menu.push(MenuEntry::Submenu { label: "Shortcut".into(), children: keys });
+        if capture::EDGES {
+            let current = config.peer(&id.to_string()).and_then(|p| p.side());
+            let side = |name: &str, label: &str, on| MenuEntry::check(&format!("edge:{id}:{name}"), label, on);
+            let mut sides = vec![side("none", "Off", current.is_none())];
+            for (s, label) in [
+                (Side::Left, "On the Left"),
+                (Side::Right, "On the Right"),
+                (Side::Top, "Above"),
+                (Side::Bottom, "Below"),
+            ] {
+                sides.push(side(s.name(), label, current == Some(s)));
+            }
+            menu.push(MenuEntry::Submenu { label: "Move the Pointer Across".into(), children: sides });
+        }
         menu.push(MenuEntry::Separator);
         menu.push(MenuEntry::item(&format!("unpair:{id}"), format!("Unpair {name}")));
         menu
@@ -310,6 +325,14 @@ impl App {
                 config.save(&self.config_dir);
                 drop(config);
                 self.update_hotkeys();
+                self.refresh();
+            }
+            "edge" => {
+                let mut config = self.config.lock().unwrap();
+                config.set_edge(&peer.id.to_string(), Side::named(choice));
+                config.save(&self.config_dir);
+                drop(config);
+                self.update_edges();
                 self.refresh();
             }
             _ => {}

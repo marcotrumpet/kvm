@@ -166,6 +166,10 @@ pub mod viewer {
 pub mod capture {
     pub fn set_hotkeys(_hotkeys: Vec<(crate::Hotkey, String)>) {}
     pub fn set_remote(_on: bool) {}
+    /// Moving the pointer across at the sides of the desktop isn't available here.
+    pub const EDGES: bool = false;
+    pub fn set_edges(_sides: Vec<(crate::edges::Side, String)>) {}
+    pub fn place_pointer(_x: i32, _y: i32) {}
     pub fn is_remote() -> bool {
         false
     }

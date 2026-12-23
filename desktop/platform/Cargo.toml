@@ -50,7 +50,7 @@ libc = "0.2" # shared memory with the X server
 libloading = "0.9" # the system's FFmpeg, for viewing the peer's screen and encoding this one on the GPU
 png = "0.18" # the pointer's picture
 qrcodegen = "1.8" # the code to pair an iPhone or iPad with
-x11rb = { version = "0.13", features = ["damage", "dpms", "randr", "shm", "xfixes", "xkb", "xtest", "resource_manager"] }
+x11rb = { version = "0.13", features = ["damage", "dpms", "randr", "shm", "xfixes", "xinput", "xkb", "xtest", "resource_manager"] }
 zbus = { version = "5", default-features = false, features = ["tokio", "blocking-api"] } # noticing the screen lock (as ksni uses it)
 
 [features]

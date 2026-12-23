@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use kvm_platform::Hotkey;
+use kvm_platform::edges::Side;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +44,10 @@ pub struct PeerConfig {
     pub name: Option<String>,
     /// Switches to it and back.
     pub hotkey: Option<HotkeyConfig>,
+    /// The side of the desktop the pointer moves across to it: left, right, top or bottom.
+    pub edge: Option<String>,
+    /// Where along that side its desktop starts, in pixels (none: centered). Only here.
+    pub edge_offset: Option<i32>,
 }
 
 impl Default for Config {
@@ -95,7 +100,8 @@ impl Config {
         if config.peers.is_empty()
             && let Some(id) = config.peer_id.clone()
         {
-            config.peers.push(PeerConfig { id, name: config.peer_name.clone(), hotkey: Some(config.hotkey) });
+            let (name, hotkey) = (config.peer_name.clone(), Some(config.hotkey));
+            config.peers.push(PeerConfig { id, name, hotkey, ..Default::default() });
         }
         config
     }
@@ -115,7 +121,7 @@ impl Config {
             return;
         }
         let hotkey = shortcuts().into_iter().find(|h| self.peers.iter().all(|p| p.hotkey != Some(*h)));
-        self.peers.push(PeerConfig { id: id.into(), name: Some(name.into()), hotkey });
+        self.peers.push(PeerConfig { id: id.into(), name: Some(name.into()), hotkey, ..Default::default() });
     }
 
     /// Gives a computer this shortcut (or none). Another one with the same loses it.
@@ -125,6 +131,18 @@ impl Config {
                 peer.hotkey = hotkey;
             } else if hotkey.is_some() && peer.hotkey == hotkey {
                 peer.hotkey = None;
+            }
+        }
+    }
+
+    /// Puts a computer past this side (or none). Another one there loses it.
+    pub fn set_edge(&mut self, id: &str, side: Option<Side>) {
+        let side = side.map(|s| s.name().to_string());
+        for peer in &mut self.peers {
+            if peer.id == id {
+                peer.edge = side.clone();
+            } else if side.is_some() && peer.edge == side {
+                peer.edge = None;
             }
         }
     }
@@ -139,6 +157,12 @@ impl Config {
         if let Err(err) = result {
             tracing::warn!("saving settings: {err}");
         }
+    }
+}
+
+impl PeerConfig {
+    pub fn side(&self) -> Option<Side> {
+        Side::named(self.edge.as_deref()?)
     }
 }
 
@@ -218,6 +242,7 @@ mod tests {
             id: "ab".into(),
             name: Some("Mac".into()),
             hotkey: Some(HotkeyConfig { ctrl: true, alt: false, shift: true, meta: false, key: 9 }),
+            ..Default::default()
         };
         assert_eq!(config.peers, [first.clone()]);
         config.add_peer("cd", "Mini");
@@ -225,7 +250,13 @@ mod tests {
         // An older version still finds the first; this one finds both.
         let text = std::fs::read_to_string(dir.join("config.json")).unwrap();
         assert!(text.contains(r#""peer_id": "ab""#), "{text}");
-        assert_eq!(Config::load(&dir).peers, [first, PeerConfig { id: "cd".into(), name: Some("Mini".into()), hotkey: Some(shortcuts()[0]) }]);
+        let second = PeerConfig {
+            id: "cd".into(),
+            name: Some("Mini".into()),
+            hotkey: Some(shortcuts()[0]),
+            ..Default::default()
+        };
+        assert_eq!(Config::load(&dir).peers, [first, second]);
         // The last one unpaired: nobody comes back.
         config.peers.clear();
         config.save(&dir);
@@ -242,6 +273,9 @@ mod tests {
         assert_ne!(config.peer("b").unwrap().hotkey, config.peer("a").unwrap().hotkey);
         config.set_hotkey("b", Some(Hotkey::DEFAULT.into()));
         assert_eq!(config.peer("a").unwrap().hotkey, None);
+        config.set_edge("a", Some(Side::Left));
+        config.set_edge("b", Some(Side::Left));
+        assert_eq!((config.peer("a").unwrap().side(), config.peer("b").unwrap().side()), (None, Some(Side::Left)));
         config.add_peer("a", "A2");
         assert_eq!(config.peers.len(), 2);
     }

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use kvm_core::{EndpointId, Event, Link, Node, NodeEvent};
 use kvm_platform::cursor::CursorChange;
+use kvm_platform::edges::{Arrangement, Rect};
 use kvm_platform::screen::ScreenHost;
 use kvm_platform::sound::SystemSound;
 use kvm_platform::video::{ScreenParams, display_list_json};
@@ -52,6 +53,33 @@ pub(crate) struct PeerState {
     pub connected: bool,
     pub stalled: bool,
     pub latency_ms: Option<f64>,
+    /// Its displays, as it last said.
+    pub displays: Vec<PeerDisplay>,
+    /// How control of it began this time.
+    entry: Entry,
+    /// It was being controlled when the link stalled: to go on once it recovers.
+    resume: Option<Entry>,
+}
+
+/// How control of a peer began, which decides how it ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Entry {
+    /// With the shortcut or the menu: until it is used again.
+    #[default]
+    Hotkey,
+    /// Past the side of this desktop: until the pointer comes back past the peer's.
+    Edge,
+}
+
+/// One of a peer's displays, from its list.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub(crate) struct PeerDisplay {
+    pub id: u32,
+    pub name: String,
+    pub main: bool,
+    /// Where it is on the peer's desktop: x, y, width, height. Windows doesn't say.
+    #[serde(default)]
+    frame: Option<[f64; 4]>,
 }
 
 impl Peer {
@@ -175,6 +203,9 @@ const LOCK_ECHO: Duration = Duration::from_secs(10);
 /// Copied files above this aren't sent ahead (the Mac's default limit).
 const CLIPBOARD_FILE_LIMIT: u64 = 500 * 1024 * 1024;
 
+/// `Confine`'s display for all of them.
+const WHOLE_DESKTOP: u32 = u32::MAX;
+
 /// Menu entries, and the panel's button.
 pub(crate) const TAKE_BACK: &str = "take-back:"; // and the peer's id
 pub(crate) const TAKE_BACK_REMOTE: &str = "take-back-remote";
@@ -234,6 +265,29 @@ impl App {
         capture::set_hotkeys(config.peers.iter().filter_map(|p| Some((p.hotkey?.into(), p.id.clone()))).collect());
     }
 
+    /// Tells the input capture which connected computers are past the sides of this desktop.
+    pub(crate) fn update_edges(&self) {
+        let config = self.config.lock().unwrap().clone();
+        let connected = |id: &str| self.peer_named(id).is_some_and(|p| p.state().connected);
+        let sides = config.peers.iter().filter(|p| connected(&p.id)).filter_map(|p| Some((p.side()?, p.id.clone())));
+        capture::set_edges(sides.collect());
+    }
+
+    /// How this desktop and the peer's are side by side, if they are.
+    fn arrangement(&self, peer: &Peer) -> Option<Arrangement> {
+        let (side, offset) = {
+            let config = self.config.lock().unwrap();
+            let saved = config.peer(&peer.id.to_string())?;
+            (saved.side()?, saved.edge_offset.map(f64::from))
+        };
+        let rect = |[left, top, width, height]: [f64; 4]| Rect { left, top, width, height };
+        let displays: Vec<_> = peer.state().displays.iter().filter_map(|d| Some((d.id, rect(d.frame?)))).collect();
+        if displays.is_empty() {
+            return None;
+        }
+        Some(Arrangement { side, offset, local: screen::displays().iter().map(Rect::from).collect(), peer: displays })
+    }
+
     /// Connects to the paired computers and starts the background work.
     pub fn start(self: &Arc<Self>) {
         let paired = self.config.lock().unwrap().peers.clone();
@@ -288,7 +342,15 @@ impl App {
         }
         let _rt = self.rt.enter();
         let (link, mut events) = self.node.link(id);
-        let state = Mutex::new(PeerState { name, connected: false, stalled: false, latency_ms: None });
+        let state = Mutex::new(PeerState {
+            name,
+            connected: false,
+            stalled: false,
+            latency_ms: None,
+            displays: Vec::new(),
+            entry: Entry::Hotkey,
+            resume: None,
+        });
         let peer = Arc::new(Peer { id, link, state });
         self.peers.lock().unwrap().push(peer.clone());
         let (app, peer) = (self.clone(), Arc::downgrade(&peer));
@@ -706,12 +768,60 @@ impl App {
         {
             old.link.leave();
         }
+        peer.set(|p| (p.entry, p.resume) = (Entry::Hotkey, None));
         peer.link.enter();
         if previous == Mode::Local {
             capture::set_remote(true);
         }
         info!("controlling {}", peer.name());
         self.refresh();
+    }
+
+    /// The pointer was pushed past the side that leads to `peer`, at this point.
+    fn cross_to(&self, peer: &Arc<Peer>, x: i32, y: i32) {
+        // A remote control (iPhone, iPad) moves this pointer: it stays here.
+        if self.mode() != Mode::Local || self.state.lock().unwrap().remote_controlling.is_some() {
+            return;
+        }
+        let Some(arrangement) = self.arrangement(peer) else {
+            warn!("can't move across to {}: it hasn't said where its displays are", peer.name());
+            return;
+        };
+        let Some((display, fx, fy)) = arrangement.entry(x as f64, y as f64) else { return };
+        self.control(peer);
+        if self.mode() == Mode::Controlling(peer.id) {
+            peer.set(|p| p.entry = Entry::Edge);
+            peer.link.pointer_abs(fx, fy, display);
+            peer.link.confine(WHOLE_DESKTOP, arrangement.side.opposite().mask());
+        }
+    }
+
+    /// The peer's pointer was pushed past the side of its desktop asked about.
+    fn left_past_edge(&self, peer: &Arc<Peer>, display: u32, along: u16) {
+        if self.mode() != Mode::Controlling(peer.id) || peer.state().entry != Entry::Edge {
+            return;
+        }
+        let back = self.arrangement(peer).and_then(|a| a.return_point(display, along));
+        self.return_from(peer.id, true);
+        if let Some((x, y)) = back {
+            capture::place_pointer(x, y);
+        }
+    }
+
+    /// Goes on controlling a peer whose link had stalled, unless something else goes on now.
+    fn resume_control(&self, peer: &Arc<Peer>, entry: Entry) {
+        if self.mode() != Mode::Local || self.state.lock().unwrap().remote_controlling.is_some() {
+            return;
+        }
+        info!("the link is back: controlling {} again", peer.name());
+        self.control(peer);
+        if entry == Entry::Edge
+            && self.mode() == Mode::Controlling(peer.id)
+            && let Some(arrangement) = self.arrangement(peer)
+        {
+            peer.set(|p| p.entry = Entry::Edge);
+            peer.link.confine(WHOLE_DESKTOP, arrangement.side.opposite().mask());
+        }
     }
 
     pub(crate) fn return_to_local(&self, notify_peer: bool) {
@@ -840,25 +950,43 @@ impl App {
                 {
                     self.request_view(size, true); // the viewer was open: resume the picture
                 }
+                self.update_edges();
                 self.refresh();
             }
+            Event::DisplayList(list) => match serde_json::from_slice(&list) {
+                Ok(displays) => {
+                    peer.set(|p| p.displays = displays);
+                    self.refresh();
+                }
+                Err(err) => warn!("{}'s displays: {err}", peer.name()),
+            },
+            Event::EdgeExit { along, display, .. } => self.left_past_edge(peer, display, along),
             Event::Disconnected { reason } => {
                 info!("disconnected from {}: {reason}", peer.name());
                 self.return_from(peer.id, false);
                 self.release_control(peer.id);
                 self.stop_screen(Viewer::Peer(peer.id));
-                peer.set(|p| (p.connected, p.stalled, p.latency_ms) = (false, false, None));
+                peer.set(|p| {
+                    (p.connected, p.stalled, p.latency_ms, p.resume) = (false, false, None, None);
+                    p.displays.clear();
+                });
+                self.update_edges();
                 self.refresh();
             }
             Event::Stalled => {
+                let resume = (self.mode() == Mode::Controlling(peer.id)).then(|| peer.state().entry);
                 self.return_from(peer.id, false);
                 self.release_control(peer.id);
                 self.stop_screen(Viewer::Peer(peer.id));
-                peer.set(|p| p.stalled = true);
+                peer.set(|p| (p.stalled, p.resume) = (true, resume));
                 self.refresh();
             }
             Event::Recovered => {
-                peer.set(|p| p.stalled = false);
+                let resume = peer.state().resume;
+                peer.set(|p| (p.stalled, p.resume) = (false, None));
+                if let Some(entry) = resume {
+                    self.resume_control(peer, entry);
+                }
                 self.refresh();
             }
             Event::Latency(rtt) => {
@@ -1058,6 +1186,7 @@ impl App {
             config.save(&self.config_dir);
         }
         self.update_hotkeys();
+        self.update_edges();
         self.refresh();
     }
 
@@ -1292,6 +1421,12 @@ impl Delegate for App {
         }
     }
 
+    fn crossed(&self, id: &str, x: i32, y: i32) {
+        if let Some(peer) = self.peer_named(id) {
+            self.cross_to(&peer, x, y);
+        }
+    }
+
     fn displays_changed(&self) {
         // One change makes several events: act once it settles.
         let change = self.display_changes.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1302,6 +1437,7 @@ impl Delegate for App {
                 return;
             }
             app.injector.displays_changed();
+            app.update_edges();
             for peer in app.peers() {
                 app.send_displays(&peer.link);
             }

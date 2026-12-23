@@ -7,6 +7,7 @@ pub mod cursor;
 pub mod indicator;
 mod inject;
 mod keymap;
+mod motion;
 #[cfg_attr(not(feature = "h264"), allow(dead_code))] // only for sharing the screen
 pub mod layout;
 pub mod monitors;
@@ -29,11 +30,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
-    ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, GrabMode, ModMask, Window, WindowClass,
+    ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, GrabMode, GrabStatus, ModMask, Window, WindowClass,
 };
+use x11rb::protocol::xinput::PointerEventFlags;
 use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
 
+use crate::edges::{EdgeWatch, Side};
 use crate::{Delegate, Hotkey, Input, MenuEntry};
 
 struct X {
@@ -69,6 +72,28 @@ const KEY_RELEASE: u8 = 3;
 const BUTTON_PRESS: u8 = 4;
 const BUTTON_RELEASE: u8 = 5;
 const MOTION_NOTIFY: u8 = 6;
+
+/// Watching the sides that lead to other computers.
+static EDGES: Mutex<Option<EdgeWatch>> = Mutex::new(None);
+/// Where the pointer was when control went to a peer, to put it back there.
+static LEFT_AT: Mutex<Option<(i16, i16)>> = Mutex::new(None);
+
+/// Where the pointer is, and the buttons and modifiers held.
+fn pointer(x: &X) -> Option<(i16, i16, u16)> {
+    let p = x.conn.query_pointer(x.root).ok()?.reply().ok()?;
+    Some((p.root_x, p.root_y, p.mask.into()))
+}
+
+/// Raw mouse events, only while they are of use.
+fn select_motion(x: &X) {
+    static SELECTED: Mutex<bool> = Mutex::new(false);
+    let wanted = capture::is_remote() || EDGES.lock().unwrap().as_ref().is_some_and(|e| !e.is_empty());
+    let mut selected = SELECTED.lock().unwrap();
+    if *selected != wanted {
+        *selected = wanted;
+        motion::select(x, wanted);
+    }
+}
 
 /// Where the pointer is parked while controlling the peer: the middle of the main monitor.
 static CENTER: Mutex<(i16, i16)> = Mutex::new((0, 0));
@@ -127,25 +152,93 @@ pub mod capture {
         }
     }
 
+    /// Moving the pointer across at the sides of the desktop works here.
+    pub const EDGES: bool = true;
+
+    /// Which sides of the desktop lead to which computer (the id [`Delegate::crossed`] gets).
+    /// Call again when the monitors change.
+    pub fn set_edges(sides: Vec<(Side, String)>) {
+        let Some(x) = x() else { return };
+        let displays = monitors::list(&x.conn, x.screen);
+        super::EDGES.lock().unwrap().get_or_insert_with(EdgeWatch::default).set(sides, &displays);
+        select_motion(x);
+        let _ = x.conn.flush();
+    }
+
+    /// Puts this computer's pointer there.
+    pub fn place_pointer(px: i32, py: i32) {
+        let Some(x) = x() else { return };
+        let _ = x.conn.warp_pointer(x11rb::NONE, x.root, 0, 0, 0, 0, px as i16, py as i16);
+        let _ = x.conn.flush();
+    }
+
+    /// Takes keyboard and pointer for the peer. False while something else has them.
+    fn grab(x: &X) -> bool {
+        let c = &x.conn;
+        let mask = EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION;
+        let cursor = invisible_cursor(x).unwrap_or(x11rb::NONE); // the parked pointer is hidden
+        let (now, none) = (x11rb::CURRENT_TIME, x11rb::NONE);
+        let keyboard = c.grab_keyboard(false, x.root, now, GrabMode::ASYNC, GrabMode::ASYNC);
+        let keyboard = keyboard.ok().and_then(|c| c.reply().ok()).is_some_and(|r| r.status == GrabStatus::SUCCESS);
+        let pointer = if motion::available(x) {
+            motion::grab(x, cursor)
+        } else {
+            let pointer = c.grab_pointer(false, x.root, mask, GrabMode::ASYNC, GrabMode::ASYNC, none, cursor, now);
+            pointer.ok().and_then(|c| c.reply().ok()).is_some_and(|r| r.status == GrabStatus::SUCCESS)
+        };
+        keyboard && pointer
+    }
+
     /// Grabs keyboard and pointer for the peer (or lets go). The pointer is parked in the
-    /// middle of the screen meanwhile; motion is how far it moved from there.
+    /// middle of the screen meanwhile, and then put back where it was.
     pub fn set_remote(on: bool) {
         let Some(x) = x() else { return };
         REMOTE.store(on, Ordering::Release);
         let c = &x.conn;
         if on {
-            let mask = EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION;
-            let _ = c.grab_keyboard(false, x.root, x11rb::CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC);
-            let cursor = invisible_cursor(x).unwrap_or(x11rb::NONE); // the parked pointer is hidden
-            let _ = c.grab_pointer(false, x.root, mask, GrabMode::ASYNC, GrabMode::ASYNC, x11rb::NONE, cursor, x11rb::CURRENT_TIME);
+            *LEFT_AT.lock().unwrap() = pointer(x).map(|(px, py, _)| (px, py));
+            if !grab(x) {
+                // The menu this was chosen from holds them until it has closed.
+                std::thread::spawn(move || {
+                    for _ in 0..100 {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        if !is_remote() {
+                            return;
+                        }
+                        if grab(x) {
+                            if !is_remote() {
+                                release(x); // meanwhile
+                            }
+                            return;
+                        }
+                    }
+                    tracing::warn!("another program holds the mouse and keyboard: they also act here");
+                });
+            }
             find_center(x);
             let (cx, cy) = center();
             let _ = c.warp_pointer(x11rb::NONE, x.root, 0, 0, 0, 0, cx, cy);
         } else {
-            let _ = c.ungrab_keyboard(x11rb::CURRENT_TIME);
-            let _ = c.ungrab_pointer(x11rb::CURRENT_TIME);
+            release(x);
+            if let Some((px, py)) = LEFT_AT.lock().unwrap().take() {
+                let _ = c.warp_pointer(x11rb::NONE, x.root, 0, 0, 0, 0, px, py);
+            }
+            if let Some(edges) = super::EDGES.lock().unwrap().as_mut() {
+                edges.disarm();
+            }
         }
+        select_motion(x);
         let _ = c.flush();
+    }
+
+    fn release(x: &X) {
+        let _ = x.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+        if motion::available(x) {
+            motion::ungrab(x);
+        } else {
+            let _ = x.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+        }
+        let _ = x.conn.flush();
     }
 
     pub fn is_remote() -> bool {
@@ -292,15 +385,54 @@ pub mod ui {
         }
         let to = delegate.clone();
         presence::watch_lock(Arc::new(move || to.screen_locked()));
+        // How far the mouse moved here since it was last looked at.
+        let mut moved: Option<(f64, f64)> = None;
         while !QUIT.load(Ordering::Acquire) {
-            let event = x.conn.wait_for_event()?;
-            handle(x, &delegate, event);
+            let event = match x.conn.poll_for_event()? {
+                Some(event) => event,
+                None => {
+                    // Caught up: where all that movement has led.
+                    if let Some((dx, dy)) = moved.take() {
+                        watch_edges(x, &delegate, dx, dy);
+                    }
+                    x.conn.wait_for_event()?
+                }
+            };
+            match event {
+                Event::XinputRawMotion(e) if capture::is_remote() => {
+                    for input in motion::remote(x, &e) {
+                        delegate.input(input);
+                    }
+                }
+                Event::XinputRawMotion(e) => {
+                    let (dx, dy) = motion::local(x, &e);
+                    let so_far = moved.get_or_insert((0.0, 0.0));
+                    *so_far = (so_far.0 + dx, so_far.1 + dy);
+                }
+                Event::XinputDeviceChanged(_) => motion::forget(),
+                Event::Error(err) => tracing::warn!("the X server refused something: {err:?}"),
+                event => handle(x, &delegate, event),
+            }
         }
         UPDATES.lock().unwrap().take();
         if let Some(handle) = TRAY.lock().unwrap().take() {
             handle.shutdown().wait();
         }
         Ok(())
+    }
+
+    /// The mouse moved here: past a side that leads to another computer?
+    fn watch_edges(x: &X, delegate: &Arc<dyn Delegate>, dx: f64, dy: f64) {
+        const BUTTONS: u16 = 0x1F00;
+        if capture::is_remote() {
+            return;
+        }
+        let Some((px, py, held)) = pointer(x) else { return };
+        let busy = held & (BUTTONS | RELEVANT) != 0;
+        let to = EDGES.lock().unwrap().as_mut().and_then(|e| e.moved(px as i32, py as i32, dx, dy, busy));
+        if let Some(to) = to {
+            delegate.crossed(&to, px as i32, py as i32);
+        }
     }
 
     /// The key that last came up, and when: a held key repeats as a release and a press at
@@ -341,21 +473,24 @@ pub mod ui {
                     send(Input::Key { hid, down });
                 }
             }
+            // Scrolling that came as such comes again as these clicks (emulated).
+            Event::XinputButtonPress(ref e) | Event::XinputButtonRelease(ref e)
+                if remote && !e.flags.contains(PointerEventFlags::POINTER_EMULATED) =>
+            {
+                button(delegate, e.detail, matches!(event, Event::XinputButtonPress(_)));
+            }
             Event::ButtonPress(e) | Event::ButtonRelease(e) if remote => {
-                let down = matches!(event, Event::ButtonPress(_));
-                let input = match (e.detail, down) {
-                    (1, _) => Input::Button { button: 0, down },
-                    (2, _) => Input::Button { button: 2, down },
-                    (3, _) => Input::Button { button: 1, down },
-                    (8, _) => Input::Button { button: 3, down },
-                    (9, _) => Input::Button { button: 4, down },
-                    (4, true) => Input::Wheel { dx: 0, dy: 1 },
-                    (5, true) => Input::Wheel { dx: 0, dy: -1 },
-                    (6, true) => Input::Wheel { dx: 1, dy: 0 },
-                    (7, true) => Input::Wheel { dx: -1, dy: 0 },
-                    _ => return,
-                };
-                send(input);
+                button(delegate, e.detail as u32, matches!(event, Event::ButtonPress(_)));
+            }
+            // With raw events the pointer is only kept away from the edges and corners, which
+            // do things on some desktops.
+            Event::XinputMotion(e) if remote => {
+                let (cx, cy) = center();
+                let far = |at: i32, center: i16| ((at >> 16) - center as i32).abs() > 100;
+                if far(e.root_x, cx) || far(e.root_y, cy) {
+                    let _ = x.conn.warp_pointer(x11rb::NONE, x.root, 0, 0, 0, 0, cx, cy);
+                    let _ = x.conn.flush();
+                }
             }
             Event::MotionNotify(e) if remote => {
                 let (cx, cy) = center();
@@ -372,6 +507,22 @@ pub mod ui {
             }
             _ => {}
         }
+    }
+
+    /// A mouse button for the peer; the wheel's are 4 to 7.
+    fn button(delegate: &Arc<dyn Delegate>, button: u32, down: bool) {
+        delegate.input(match (button, down) {
+            (1, _) => Input::Button { button: 0, down },
+            (2, _) => Input::Button { button: 2, down },
+            (3, _) => Input::Button { button: 1, down },
+            (8, _) => Input::Button { button: 3, down },
+            (9, _) => Input::Button { button: 4, down },
+            (4, true) => Input::Wheel { dx: 0, dy: 1 },
+            (5, true) => Input::Wheel { dx: 0, dy: -1 },
+            (6, true) => Input::Wheel { dx: 1, dy: 0 },
+            (7, true) => Input::Wheel { dx: -1, dy: 0 },
+            _ => return,
+        });
     }
 
     /// The app icon's look at 32x32, as ARGB32 in network byte order.

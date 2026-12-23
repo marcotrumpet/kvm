@@ -85,6 +85,13 @@ enum Command {
         /// Send `--send` files as clipboard contents (to the peer's clipboard cache).
         #[arg(long)]
         clip_files: bool,
+        /// Say this is where the displays are, as the JSON list in docs/protocol.md.
+        #[arg(long)]
+        displays: Option<String>,
+        /// When the peer moves its pointer across to here, send it back after this many
+        /// milliseconds, from the middle of the side of this display.
+        #[arg(long, num_args = 2, value_names = ["MS", "DISPLAY"])]
+        exit_after: Vec<u32>,
         /// Where received files go [default: ~/Downloads].
         #[arg(long)]
         downloads: Option<PathBuf>,
@@ -136,10 +143,10 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|_| "kvm-cli".into())
     });
     let node = Node::bind(&state, host).await?;
-    let (peer, synthetic, bench, view, asked, save, script, send, clip, clip_files) = match cli.command {
+    let (peer, synthetic, bench, view, asked, save, script, send, clip, clip_files, displays, exit_after) = match cli.command {
         Command::Run {
             peer, synthetic, bench, view, size, fit, text_size, display, audio, cursor, save, script, kbps, send, clip, clip_files,
-            downloads,
+            displays, exit_after, downloads,
         } => {
             if let Some(dir) = downloads {
                 kvm_core::set_clipboard_dir(dir.join("clipboard"));
@@ -157,7 +164,7 @@ async fn main() -> Result<()> {
                 audio,
                 text_size,
             };
-            (peer, synthetic, bench, view, asked, save, script, send, clip, clip_files)
+            (peer, synthetic, bench, view, asked, save, script, send, clip, clip_files, displays, exit_after)
         }
         Command::Id => {
             println!("{}", node.id());
@@ -241,6 +248,9 @@ async fn main() -> Result<()> {
                     println!("{event:?}");
                     if !started_jobs {
                         started_jobs = true;
+                        if let Some(list) = displays.clone() {
+                            link.send_display_list(list.into_bytes());
+                        }
                         if let Some(text) = clip.clone() {
                             // One entry: see docs/protocol.md, Clipboard.
                             let mut payload = b"\x00\x01\x00\x0atext/plain".to_vec();
@@ -265,6 +275,16 @@ async fn main() -> Result<()> {
                             bench_until = Some(Instant::now() + Duration::from_secs(secs));
                             tokio::spawn(bench_pings(link.clone(), secs));
                         }
+                    }
+                }
+                Event::Confine { edges, .. } => {
+                    println!("{event:?}");
+                    if let [ms, display] = exit_after[..] {
+                        let link = link.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(ms as u64)).await;
+                            link.edge_exit(edges.trailing_zeros() as u8, 32768, display);
+                        });
                     }
                 }
                 Event::Audio(payload) => {

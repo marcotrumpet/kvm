@@ -85,6 +85,9 @@ pub trait Delegate: Send + Sync + 'static {
     /// this id ([`capture::set_hotkeys`]).
     fn hotkey(&self, id: &str);
     fn menu(&self, id: &str);
+    /// The pointer was pushed past the side of the desktop that leads to `id`
+    /// ([`capture::set_edges`]), at this point.
+    fn crossed(&self, _id: &str, _x: i32, _y: i32) {}
     /// The user locked this computer's screen.
     fn screen_locked(&self) {}
     /// Monitors were added, removed, moved or resized (may come several times for one change).
@@ -102,6 +105,7 @@ pub struct Copied {
 }
 
 pub mod cursor;
+pub mod edges;
 pub mod pointer;
 pub mod video;
 

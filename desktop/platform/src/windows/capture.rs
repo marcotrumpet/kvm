@@ -64,6 +64,11 @@ pub fn set_remote(on: bool) {
     REMOTE.store(on, Ordering::Release);
 }
 
+/// Moving the pointer across at the sides of the desktop isn't available here.
+pub const EDGES: bool = false;
+pub fn set_edges(_sides: Vec<(crate::edges::Side, String)>) {}
+pub fn place_pointer(_x: i32, _y: i32) {}
+
 pub fn is_remote() -> bool {
     REMOTE.load(Ordering::Acquire)
 }
