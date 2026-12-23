@@ -223,7 +223,7 @@ async fn main() -> Result<()> {
                     host_kbps.store(kbps, std::sync::atomic::Ordering::Relaxed);
                 }
                 Event::Clipboard(bytes) => {
-                    println!("Clipboard: {} bytes: {:?}", bytes.len(), String::from_utf8_lossy(&bytes[..bytes.len().min(60)]));
+                    println!("Clipboard: {} bytes: {:?}", bytes.len(), String::from_utf8_lossy(&bytes[..bytes.len().min(200)]));
                 }
                 Event::FileSendProgress { .. } | Event::FileReceiveProgress { .. } => {}
                 Event::KeyframeRequested => {
@@ -242,7 +242,11 @@ async fn main() -> Result<()> {
                     if !started_jobs {
                         started_jobs = true;
                         if let Some(text) = clip.clone() {
-                            link.send_clipboard(text.into_bytes());
+                            // One entry: see docs/protocol.md, Clipboard.
+                            let mut payload = b"\x00\x01\x00\x0atext/plain".to_vec();
+                            payload.extend_from_slice(&(text.len() as u32).to_be_bytes());
+                            payload.extend_from_slice(text.as_bytes());
+                            link.send_clipboard(payload);
                         }
                         if !send.is_empty() {
                             println!("sending files: transfer {:?}", link.send_files(send.clone(), clip_files));

@@ -35,6 +35,27 @@ impl CursorSource {
     }
 }
 
+/// Saying who uses this computer is left to the tray.
+pub mod indicator {
+    use std::sync::Arc;
+
+    pub struct Notice {
+        pub id: String,
+        pub text: String,
+    }
+
+    pub fn show(_notices: Vec<Notice>, _on_take_back: Arc<dyn Fn(&str) + Send + Sync>) {}
+}
+
+/// Waking the display, and over the network, isn't done here.
+pub mod presence {
+    pub fn wake_display() {}
+
+    pub fn mac_address() -> Option<Vec<u8>> {
+        None
+    }
+}
+
 /// Sending this computer's sound isn't available here.
 pub mod sound {
     use std::sync::Arc;
@@ -168,14 +189,16 @@ pub mod clipboard {
         pub fn new() -> anyhow::Result<Self> {
             anyhow::bail!("no clipboard on this platform")
         }
+        pub fn changed(&mut self) -> bool {
+            false
+        }
+        pub fn read(&mut self) -> Option<crate::Copied> {
+            None
+        }
         pub fn text(&mut self) -> Option<String> {
             None
         }
-        pub fn set_text(&mut self, _text: &str) {}
-        pub fn files(&mut self) -> Option<Vec<std::path::PathBuf>> {
-            None
-        }
-        pub fn set_files(&mut self, _paths: &[std::path::PathBuf]) {}
+        pub fn set(&mut self, _copied: &crate::Copied) {}
     }
 }
 
@@ -184,6 +207,7 @@ pub mod dialog {
         false
     }
     pub fn tell(_title: &str, _text: &str) {}
+    pub fn note(_title: &str, _text: &str) {}
     pub fn choose_files(_title: &str) -> Vec<std::path::PathBuf> {
         Vec::new()
     }

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use kvm_platform::cursor::CursorChange;
 use kvm_platform::screen::ScreenHost;
 use kvm_platform::video::ScreenParams;
-use kvm_platform::{CursorSource, Injector};
+use kvm_platform::{Copied, CursorSource, Injector};
 
 /// One test at a time: they share the pointer and the keyboard.
 fn desktop() -> Option<MutexGuard<'static, ()>> {
@@ -59,7 +59,15 @@ fn typed(type_it: impl FnOnce(&Injector)) -> String {
     injector.begin();
     type_it(&injector);
     injector.end();
-    std::thread::sleep(Duration::from_millis(500));
+    // Until the terminal has caught up, however busy the machine is.
+    let size = || std::fs::metadata(file).unwrap().len();
+    let mut last = (size(), Instant::now());
+    while last.1.elapsed() < Duration::from_millis(700) {
+        std::thread::sleep(Duration::from_millis(50));
+        if size() != last.0 {
+            last = (size(), Instant::now());
+        }
+    }
     let _ = term.kill();
     let _ = term.wait();
     std::fs::read_to_string(file).unwrap()
@@ -310,4 +318,150 @@ fn sends_what_is_played() {
     let _ = tone.wait();
     let payloads = payloads.lock().unwrap();
     assert!(payloads.iter().all(|p| p[0] == 2), "Opus packets"); // see docs/protocol.md, Sound
+}
+
+// MARK: Clipboard, presence
+
+#[test]
+fn reads_every_form_of_a_copy() {
+    let Some(_one) = desktop() else { return };
+    let mut board = kvm_platform::clipboard::Clipboard::new().unwrap();
+    let copied = |board: &mut kvm_platform::clipboard::Clipboard| {
+        wait_for("the copy", || board.changed());
+        board.read()
+    };
+    sh("printf 'perché 😀' | xclip -selection clipboard -t UTF8_STRING >/dev/null 2>&1");
+    assert_eq!(copied(&mut board), Some(Copied { text: Some("perché 😀".into()), ..Default::default() }));
+    // Bigger than one go: in pieces.
+    sh("convert -size 1500x1000 plasma:fractal -depth 8 PNG32:/tmp/big.png; exec xclip -selection clipboard -t image/png /tmp/big.png >/dev/null 2>&1");
+    let png = std::fs::read("/tmp/big.png").unwrap();
+    assert!(png.len() > 1_000_000);
+    assert!(copied(&mut board).unwrap().png.as_deref() == Some(&png[..]));
+
+    // What a peer copied: pasteable, and not taken for a copy made here.
+    let pasted = |target: &str| sh(&format!("xclip -o -selection clipboard -t {target}"));
+    board.set(&Copied { text: Some("ciao".into()), html: Some("<b>ciao</b>".into()), ..Default::default() });
+    assert_eq!(pasted("UTF8_STRING"), "ciao");
+    assert!(pasted("text/html").contains("<b>ciao</b>"));
+    board.set(&Copied { png: Some(png), ..Default::default() });
+    sh("xclip -o -selection clipboard -t image/png > /tmp/pasted.png");
+    assert_eq!(sh("compare -metric AE /tmp/big.png /tmp/pasted.png null: 2>&1"), "0");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!board.changed());
+    sh("printf again | xclip -selection clipboard >/dev/null 2>&1");
+    assert_eq!(copied(&mut board).unwrap().text.as_deref(), Some("again"));
+}
+
+/// Offers a password the way KeePassXC and others do.
+#[test]
+fn copied_passwords_stay_here() {
+    let Some(_one) = desktop() else { return };
+    let mut board = kvm_platform::clipboard::Clipboard::new().unwrap();
+    // xclip answers every target alike, so its content is both the secret and the mark.
+    sh("printf secret | xclip -selection clipboard -t x-kde-passwordManagerHint >/dev/null 2>&1");
+    wait_for("the copy", || board.changed());
+    assert_eq!(board.read(), None);
+}
+
+#[test]
+fn says_who_is_using_the_computer() {
+    let Some(_one) = desktop() else { return };
+    let clicked = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let to = clicked.clone();
+    let act: kvm_platform::indicator::OnTakeBack = std::sync::Arc::new(move |id: &str| to.lock().unwrap().push(id.to_string()));
+    let notice = |id: &str, text: &str| kvm_platform::indicator::Notice { id: id.into(), text: text.into() };
+    kvm_platform::indicator::show(
+        vec![notice("mac", "MacBook di Zoë is controlling this computer"), notice("phone", "iPhone is viewing this screen")],
+        act.clone(),
+    );
+    let windows = || sh("xdotool search --name 'KVM indicator'").lines().count();
+    wait_for("both panels", || windows() == 2);
+    std::thread::sleep(Duration::from_millis(300));
+    if let Ok(dir) = std::env::var("KVM_PICTURES") {
+        sh(&format!("import -window root -crop 640x140+1280+0 {dir}/indicator.png"));
+    }
+    // The second one's button, near its right end.
+    sh("xdotool mousemove 1870 79 click 1");
+    wait_for("the click", || !clicked.lock().unwrap().is_empty());
+    assert_eq!(*clicked.lock().unwrap(), ["phone"]);
+    kvm_platform::indicator::show(Vec::new(), act);
+    wait_for("no panels", || windows() == 0);
+}
+
+/// A stand-in for logind, on the test desktop's bus.
+mod logind {
+    use zbus::zvariant::{ObjectPath, OwnedObjectPath};
+
+    pub struct Manager;
+
+    #[zbus::interface(name = "org.freedesktop.login1.Manager")]
+    impl Manager {
+        fn get_session(&self, _id: &str) -> OwnedObjectPath {
+            ObjectPath::try_from("/org/freedesktop/login1/session/_31").unwrap().into()
+        }
+    }
+
+    pub struct Session {
+        pub locked: bool,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.login1.Session")]
+    impl Session {
+        async fn lock(&mut self, #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>) {
+            self.locked = true;
+            let _ = self.locked_hint_changed(&emitter).await;
+        }
+
+        #[zbus(property)]
+        fn locked_hint(&self) -> bool {
+            self.locked
+        }
+    }
+}
+
+#[test]
+fn notices_the_screen_locking() {
+    let Some(_one) = desktop() else { return };
+    let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
+    // SAFETY: the other tests, which might read the environment, wait their turn.
+    unsafe {
+        std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", address);
+        std::env::set_var("XDG_SESSION_ID", "1");
+    }
+    let _logind = zbus::blocking::connection::Builder::session()
+        .unwrap()
+        .name("org.freedesktop.login1")
+        .unwrap()
+        .serve_at("/org/freedesktop/login1", logind::Manager)
+        .unwrap()
+        .serve_at("/org/freedesktop/login1/session/_31", logind::Session { locked: false })
+        .unwrap()
+        .build()
+        .unwrap();
+    let locks = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let count = locks.clone();
+    kvm_platform::presence::watch_lock(std::sync::Arc::new(move || {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    std::thread::sleep(Duration::from_millis(500));
+    Injector::default().lock_screen();
+    wait_for("the lock", || locks.load(std::sync::atomic::Ordering::SeqCst) == 1);
+    // A screensaver that only says so on the session bus.
+    sh("dbus-send --session --type=signal /org/cinnamon/ScreenSaver org.cinnamon.ScreenSaver.ActiveChanged boolean:true");
+    wait_for("the other lock", || locks.load(std::sync::atomic::Ordering::SeqCst) == 2);
+}
+
+#[test]
+fn wakes_the_display() {
+    let Some(_one) = desktop() else { return };
+    let on = || sh("xset q | grep -c 'Monitor is On'") == "1";
+    kvm_platform::presence::wake_display(); // harmless in any case
+    if sh("xset q | grep -c 'not have the DPMS'") == "1" {
+        eprintln!("not tested: this X server can't turn the display off");
+        return;
+    }
+    sh("xset +dpms dpms 600 600 600; xset dpms force off");
+    assert!(!on());
+    kvm_platform::presence::wake_display();
+    assert!(on());
 }

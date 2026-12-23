@@ -3,8 +3,9 @@
 #   desktop/linux/test/run.sh desktop/linux/test/e2e.sh
 set -u
 cd /tmp
-(cd /src && cargo build -q -p kvm-core -p kvm-desktop --bins) || exit 1
-kvm=/target/debug/kvm cli=/target/debug/kvm-cli
+# KVM_BIN: a folder with binaries to test instead of building them.
+[ -n "${KVM_BIN:-}" ] || (cd /src && cargo build -q -p kvm-core -p kvm-desktop --bins) || exit 1
+kvm=${KVM_BIN:-/target/debug}/kvm cli=${KVM_BIN:-/target/debug}/kvm-cli
 failed=0
 check() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; failed=1; fi; }
 layout() { xrandr | grep ' connected\|\*' | tr -s ' '; }
@@ -23,11 +24,17 @@ before=$(layout)
 start
 LC_ALL=C.UTF-8 xterm -u8 -e 'stty -echo -icanon min 1; exec cat > /tmp/typed' & term=$!
 sleep 1
+(sleep 3; xclip -o -selection clipboard > pasted; xdotool search --name 'KVM indicator' > panels) &
 ffmpeg -v error -re -f lavfi -i sine=frequency=440:duration=60 -ac 2 -f pulse kvm-test & tone=$!
-run 12 --view 9 --audio --cursor --save /tmp/shown.h264 \
-    --do "enter; abs 0.02 0.02 0; wait 300; text perché 😀 ciao; wait 700; abs 0.5 0.5 0; confine 4294967295 15; wait 300; move -3000 0; move -100 0; wait 300; leave"
+(sleep 6; printf 'dal pc' | xclip -selection clipboard) &
+run 12 --view 9 --clip "dal Mac €" --audio --cursor --save /tmp/shown.h264 \
+    --do "enter; abs 0.02 0.02 0; wait 300; text perché 😀 ciao; wait 700; abs 0.5 0.5 0; confine 4294967295 15; wait 1500; move -3000 0; move -100 0; wait 300; leave"
 kill $tone $term
+check "what the peer copied, not sent back" '! grep -q "Clipboard.*dal Mac" out'
+check "what was copied here" 'grep -q "Clipboard: .*dal pc" out'
 check "typed text" '[ "$(cat typed)" = "perché 😀 ciao" ]'
+check "pasted" '[ "$(cat pasted)" = "dal Mac €" ]'
+check "says who is in control" '[ -s panels ]'
 check "display list with frames" 'grep -q "DisplayList.*frame" out'
 check "left past the edge" 'grep -q EdgeExit out'
 check "pointer's look" 'grep -q "CursorImage: shape" out'

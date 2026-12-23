@@ -1,8 +1,10 @@
 //! Clipboard sharing, in the apps' payload format (docs/protocol.md): `count: u16 BE`, then
 //! per entry `type_len: u16 BE | MIME type | len: u32 BE | bytes`. Used here: `text/plain`,
-//! and copied files (`application/x-kvm-files`: JSON `{"transfer", "names"}`, the files
-//! themselves sent ahead into the receiver's clipboard cache). The Mac's rich text and
-//! images are skipped.
+//! `text/html`, `image/png`, and copied files (`application/x-kvm-files`: JSON `{"transfer",
+//! "names"}`, the files themselves sent ahead into the receiver's clipboard cache). The Mac's
+//! RTF is skipped: it sends the same as HTML.
+
+use kvm_platform::Copied;
 
 pub const FILES: &str = "application/x-kvm-files";
 pub const FILES_TOO_LARGE: &str = "application/x-kvm-files-too-large";
@@ -18,8 +20,32 @@ pub fn encode(entries: &[(&str, &[u8])]) -> Vec<u8> {
     out
 }
 
-pub fn encode_text(text: &str) -> Vec<u8> {
-    encode(&[("text/plain", text.as_bytes())])
+/// The most shared of contents other than files (the Mac's limit).
+const MAX_BYTES: usize = 30 * 1024 * 1024;
+
+/// What was copied, other than files. None if there is nothing, or too much.
+pub fn encode_contents(copied: &Copied) -> Option<Vec<u8>> {
+    let entries: Vec<(&str, &[u8])> = [
+        ("text/plain", copied.text.as_deref().map(str::as_bytes)),
+        ("text/html", copied.html.as_deref().map(str::as_bytes)),
+        ("image/png", copied.png.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(mime, bytes)| Some((mime, bytes.filter(|b| !b.is_empty())?)))
+    .collect();
+    let size: usize = entries.iter().map(|e| e.1.len()).sum();
+    if size > MAX_BYTES {
+        tracing::info!("copied contents not shared: {size} bytes is too large");
+        return None;
+    }
+    (!entries.is_empty()).then(|| encode(&entries))
+}
+
+/// Contents copied on a peer, if there is anything in them for this computer.
+pub fn decode_contents(payload: &[u8]) -> Option<Copied> {
+    let text = |mime| entry(payload, mime).and_then(|b| String::from_utf8(b).ok());
+    let copied = Copied { text: text("text/plain"), html: text("text/html"), png: entry(payload, "image/png"), ..Default::default() };
+    (copied != Copied::default()).then_some(copied)
 }
 
 /// Copied files: the transfer carrying them and their top-level names.
@@ -44,9 +70,16 @@ pub fn decode_files(payload: &[u8]) -> Option<(u64, Vec<String>)> {
     Some((transfer, names))
 }
 
-/// The `text/plain` entry, if there is one.
-pub fn decode_text(payload: &[u8]) -> Option<String> {
-    String::from_utf8(entry(payload, "text/plain")?).ok()
+/// Files copied on the peer that were too big to send: what to say about them.
+pub fn decode_files_too_large(payload: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(&entry(payload, FILES_TOO_LARGE)?).ok()?;
+    let names = value.get("names")?.as_array()?;
+    let what = match names.as_slice() {
+        [one] => one.as_str()?.to_string(),
+        many => format!("{} items", many.len()),
+    };
+    let mb = value.get("bytes")?.as_f64()? / 1e6;
+    Some(format!("{what} ({mb:.0} MB) too large to paste here: use Send Files"))
 }
 
 /// The bytes of the first entry of type `wanted`.
@@ -77,9 +110,25 @@ fn entry(payload: &[u8], wanted: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    fn decode_text(payload: &[u8]) -> Option<String> {
+        decode_contents(payload)?.text
+    }
+
     #[test]
     fn round_trip() {
-        assert_eq!(decode_text(&encode_text("héllo")).as_deref(), Some("héllo"));
+        let copied = Copied { text: Some("héllo".into()), html: Some("<b>héllo</b>".into()), ..Default::default() };
+        assert_eq!(decode_contents(&encode_contents(&copied).unwrap()), Some(copied));
+        let copied = Copied { png: Some(vec![0x89, 0, 255]), ..Default::default() };
+        assert_eq!(decode_contents(&encode_contents(&copied).unwrap()), Some(copied));
+        assert_eq!(encode_contents(&Copied::default()), None);
+        assert_eq!(encode_contents(&Copied { png: Some(vec![1; MAX_BYTES + 1]), ..Default::default() }), None);
+    }
+
+    #[test]
+    fn says_what_was_too_large() {
+        let payload = encode_files_too_large(&["Film.mov".into()], 1_500_000_000);
+        assert_eq!(decode_files_too_large(&payload).unwrap(), "Film.mov (1500 MB) too large to paste here: use Send Files");
+        assert_eq!(decode_contents(&payload), None);
     }
 
     #[test]
@@ -111,6 +160,6 @@ mod tests {
 
     #[test]
     fn rejects_truncated() {
-        assert_eq!(decode_text(&encode_text("hello")[..10]), None);
+        assert_eq!(decode_text(&encode(&[("text/plain", b"hello")])[..10]), None);
     }
 }

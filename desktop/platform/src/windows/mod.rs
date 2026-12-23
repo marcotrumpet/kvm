@@ -50,32 +50,54 @@ pub fn system_proxy() -> Option<String> {
 
 /// Text on the clipboard. Use from one thread.
 pub mod clipboard {
-    pub struct Clipboard(arboard::Clipboard);
+    use crate::Copied;
+
+    /// Text and files. Polled: change notifications need a window.
+    pub struct Clipboard {
+        board: arboard::Clipboard,
+        last: Option<Copied>,
+    }
 
     impl Clipboard {
         pub fn new() -> anyhow::Result<Self> {
-            Ok(Clipboard(arboard::Clipboard::new()?))
+            let mut clipboard = Clipboard { board: arboard::Clipboard::new()?, last: None };
+            clipboard.last = clipboard.read();
+            Ok(clipboard)
+        }
+
+        /// Whether something was copied here since last asked (not what was set through this).
+        pub fn changed(&mut self) -> bool {
+            let now = self.read();
+            let changed = now != self.last;
+            self.last = now;
+            changed
+        }
+
+        pub fn read(&mut self) -> Option<Copied> {
+            let files = self.board.get().file_list().unwrap_or_default();
+            // Files' names as text aren't worth sending.
+            let text = if files.is_empty() { self.text().filter(|t| !t.is_empty()) } else { None };
+            let copied = Copied { files, text, ..Default::default() };
+            (copied != Copied::default()).then_some(copied)
         }
 
         pub fn text(&mut self) -> Option<String> {
-            self.0.get_text().ok()
+            self.board.get_text().ok()
         }
 
-        pub fn set_text(&mut self, text: &str) {
-            if let Err(err) = self.0.set_text(text) {
+        /// Puts what a peer copied here.
+        pub fn set(&mut self, copied: &Copied) {
+            let result = if !copied.files.is_empty() {
+                self.board.set().file_list(&copied.files)
+            } else if let Some(text) = &copied.text {
+                self.board.set_text(text)
+            } else {
+                return;
+            };
+            if let Err(err) = result {
                 tracing::warn!("setting the clipboard: {err}");
             }
-        }
-
-        /// Files copied in the file manager, if that's what the clipboard holds.
-        pub fn files(&mut self) -> Option<Vec<std::path::PathBuf>> {
-            self.0.get().file_list().ok().filter(|f| !f.is_empty())
-        }
-
-        pub fn set_files(&mut self, paths: &[std::path::PathBuf]) {
-            if let Err(err) = self.0.set().file_list(paths) {
-                tracing::warn!("putting files on the clipboard: {err}");
-            }
+            self.last = self.read();
         }
     }
 }
@@ -95,6 +117,12 @@ pub mod dialog {
     pub fn tell(title: &str, text: &str) {
         let style = MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND;
         unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(title), style) };
+    }
+
+    /// Something worth knowing that needs no answer. Doesn't block.
+    pub fn note(title: &str, text: &str) {
+        let (title, text) = (title.to_string(), text.to_string());
+        std::thread::spawn(move || tell(&title, &text));
     }
 
     /// The standard Open dialog, several files at once; empty if cancelled.

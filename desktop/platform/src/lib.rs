@@ -90,6 +90,16 @@ pub trait Delegate: Send + Sync + 'static {
     fn displays_changed(&self) {}
 }
 
+/// What was copied, in every form it is shared in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Copied {
+    /// In the file manager. Alone.
+    pub files: Vec<std::path::PathBuf>,
+    pub text: Option<String>,
+    pub html: Option<String>,
+    pub png: Option<Vec<u8>>,
+}
+
 pub mod cursor;
 pub mod pointer;
 pub mod video;
@@ -121,14 +131,14 @@ pub mod h264;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use unsupported::CursorSource;
+pub use unsupported::{CursorSource, indicator, presence};
 #[cfg(windows)]
 pub use windows::{Injector, capture, clipboard, dialog, screen, system_proxy, ui, updater, viewer};
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{Injector, capture, clipboard, cursor::CursorSource, dialog, system_proxy, ui, updater, viewer};
+pub use linux::{Injector, capture, clipboard, cursor::CursorSource, dialog, indicator, presence, system_proxy, ui, updater, viewer};
 #[cfg(all(target_os = "linux", feature = "h264"))]
 pub use linux::screen;
 #[cfg(all(target_os = "linux", not(feature = "h264")))]
@@ -138,4 +148,4 @@ pub use unsupported::screen;
 /// h264 feature, sending the microphone without the opus feature, receiving it on Windows.
 mod unsupported;
 #[cfg(not(any(windows, target_os = "linux")))]
-pub use unsupported::{CursorSource, Injector, capture, clipboard, dialog, screen, system_proxy, ui, updater, viewer};
+pub use unsupported::{CursorSource, Injector, capture, clipboard, dialog, indicator, presence, screen, system_proxy, ui, updater, viewer};

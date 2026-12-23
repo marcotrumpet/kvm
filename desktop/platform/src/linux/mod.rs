@@ -2,7 +2,9 @@
 //! Wayland sessions aren't supported yet (no global input capture or injection there
 //! without libei and portals).
 
+pub mod clipboard;
 pub mod cursor;
+pub mod indicator;
 mod inject;
 mod keymap;
 #[cfg_attr(not(feature = "h264"), allow(dead_code))] // only for sharing the screen
@@ -247,6 +249,8 @@ pub mod ui {
             }
             Err(err) => tracing::warn!("no tray (is a StatusNotifierItem host running?): {err}"),
         }
+        let to = delegate.clone();
+        presence::watch_lock(Arc::new(move || to.screen_locked()));
         while !QUIT.load(Ordering::Acquire) {
             let event = x.conn.wait_for_event()?;
             handle(x, &delegate, event);
@@ -368,38 +372,6 @@ pub fn system_proxy() -> Option<String> {
     Some(format!("http://{host}:{port}"))
 }
 
-/// Text on the clipboard. Use from one thread (arboard serves pastes from its own).
-pub mod clipboard {
-    pub struct Clipboard(arboard::Clipboard);
-
-    impl Clipboard {
-        pub fn new() -> anyhow::Result<Self> {
-            Ok(Clipboard(arboard::Clipboard::new()?))
-        }
-
-        pub fn text(&mut self) -> Option<String> {
-            self.0.get_text().ok()
-        }
-
-        pub fn set_text(&mut self, text: &str) {
-            if let Err(err) = self.0.set_text(text) {
-                tracing::warn!("setting the clipboard: {err}");
-            }
-        }
-
-        /// Files copied in the file manager, if that's what the clipboard holds.
-        pub fn files(&mut self) -> Option<Vec<std::path::PathBuf>> {
-            self.0.get().file_list().ok().filter(|f| !f.is_empty())
-        }
-
-        pub fn set_files(&mut self, paths: &[std::path::PathBuf]) {
-            if let Err(err) = self.0.set().file_list(paths) {
-                tracing::warn!("putting files on the clipboard: {err}");
-            }
-        }
-    }
-}
-
 /// Questions and notices through zenity or kdialog, whichever is installed. Blocking.
 /// The text is shown as-is (it can hold a name another machine chose): zenity without
 /// markup, and for kdialog and notifications, which guess, with no angle brackets.
@@ -428,6 +400,11 @@ pub mod dialog {
         if zenity.is_err() {
             let _ = Command::new("notify-send").args([title, &no_tags(text)]).status();
         }
+    }
+
+    /// Something worth knowing that needs no answer. Doesn't block.
+    pub fn note(title: &str, text: &str) {
+        let _ = Command::new("notify-send").args([title, &no_tags(text)]).spawn();
     }
 
     /// A file chooser, several files at once; empty if cancelled.

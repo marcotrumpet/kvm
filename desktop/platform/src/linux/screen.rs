@@ -47,6 +47,8 @@ pub type ReadyCheck = Box<dyn Fn() -> bool + Send>;
 /// With nothing reported as drawn, the screen is still looked at this often: some full-screen
 /// programs draw past X.
 const LOOK_ANYWAY: Duration = Duration::from_millis(250);
+/// How often the screen saver is held off while someone watches.
+const KEEP_AWAKE: Duration = Duration::from_secs(30);
 /// The most when the processor encodes: beyond it, that is what can't keep up.
 const SOFTWARE_KBPS: u32 = 20_000;
 
@@ -293,6 +295,7 @@ fn share(shared: &Shared, sink: &mut FrameSink, ready: &ReadyCheck, layout: &mut
     let (mut nv12, mut last) = (Vec::new(), Vec::new());
     let interval = Duration::from_secs(1) / fps;
     let mut looked: Option<Instant> = None;
+    let mut woken: Option<Instant> = None;
     let mut drawn = true;
     let mut pointer = None;
     let mut times = Times::default();
@@ -309,6 +312,11 @@ fn share(shared: &Shared, sink: &mut FrameSink, ready: &ReadyCheck, layout: &mut
                 }
                 _ => {}
             }
+        }
+        // Someone is watching: the display stays on.
+        if woken.is_none_or(|t| t.elapsed() >= KEEP_AWAKE) {
+            woken = Some(started);
+            let _ = super::presence::wake(&conn);
         }
         let wanted = shared.bitrate_kbps.load(Ordering::Acquire);
         if wanted != kbps {

@@ -16,7 +16,9 @@ use kvm_platform::video::{ScreenParams, display_list_json};
 use kvm_platform::mic_feed::MicFeed;
 use kvm_platform::microphone::{self, Microphone};
 use kvm_platform::viewer::{self, ViewerEvent};
-use kvm_platform::{CursorSource, Delegate, Injector, Input, MenuEntry, capture, dialog, screen, ui, updater};
+use kvm_platform::{
+    Copied, CursorSource, Delegate, Injector, Input, MenuEntry, capture, dialog, indicator, presence, screen, ui, updater,
+};
 use tokio::runtime::Handle;
 use tracing::{info, warn};
 
@@ -54,7 +56,9 @@ pub struct App {
     mic_feed: Mutex<Option<MicFeed>>,
     state: Mutex<State>,
     injector: Injector,
-    /// Clipboard text received from the peer, to set on the clipboard thread.
+    /// When the peer last had this screen locked: that isn't passed back.
+    locked_by_peer: Mutex<Option<Instant>>,
+    /// What was received from the peer, to set on the clipboard thread.
     clipboard_in: std::sync::mpsc::Sender<ClipboardIn>,
     clipboard_rx: Mutex<Option<std::sync::mpsc::Receiver<ClipboardIn>>>,
     mac_keys: Mutex<MacKeys>,
@@ -83,15 +87,23 @@ struct MacKeys {
 
 /// For the clipboard thread.
 enum ClipboardIn {
-    Text(String),
+    /// Not files.
+    Contents(Copied),
     /// Files copied on the peer, coming into the clipboard cache as `transfer`.
     Files { transfer: u64, names: Vec<String> },
     /// All of a clipboard transfer's files are in the cache.
     Arrived(u64),
 }
 
+/// This screen locking so soon after the peer had it locked is that lock.
+const LOCK_ECHO: Duration = Duration::from_secs(10);
+
 /// Copied files above this aren't sent ahead (the Mac's default limit).
 const CLIPBOARD_FILE_LIMIT: u64 = 500 * 1024 * 1024;
+
+/// Menu entries, and the panel's button.
+const TAKE_BACK: &str = "take-back";
+const TAKE_BACK_REMOTE: &str = "take-back-remote";
 
 struct State {
     mode: Mode,
@@ -138,6 +150,7 @@ impl App {
             microphone: Mutex::new(None),
             mic_feed: Mutex::new(MicFeed::new()),
             injector: Injector::default(),
+            locked_by_peer: Mutex::new(None),
             clipboard_in,
             clipboard_rx: Mutex::new(Some(clipboard_rx)),
             mac_keys: Mutex::default(),
@@ -234,7 +247,9 @@ impl App {
         match event {
             Event::Connected { peer, name } => {
                 info!("remote control {name} connected");
-                self.send_displays(self.remotes.lock().unwrap().clone());
+                let link = self.remotes.lock().unwrap().clone();
+                self.send_wake_address(&link);
+                self.send_displays(link);
                 let mut config = self.config.lock().unwrap();
                 let id = peer.to_string();
                 if config.remotes.get(&id).is_some_and(|n| *n != name) && !name.is_empty() {
@@ -248,6 +263,7 @@ impl App {
                 self.return_to_local(true);
                 self.state.lock().unwrap().remote_controlling = Some(name);
                 *self.mac_keys.lock().unwrap() = MacKeys::default();
+                presence::wake_display();
                 self.injector.begin();
                 self.refresh();
             }
@@ -273,9 +289,9 @@ impl App {
             Event::Text(text) if controlling() => self.injector.text(&text),
             Event::PointerAbs { x, y, display } if controlling() => self.injector.warp(x, y, display),
             Event::Microphone(payload) if controlling() => self.feed_microphone(&payload),
-            Event::Clipboard(payload) => {
-                if let Some(text) = clipboard::decode_text(&payload) {
-                    let _ = self.clipboard_in.send(ClipboardIn::Text(text));
+            Event::Clipboard(payload) if self.config.lock().unwrap().share_clipboard => {
+                if let Some(copied) = clipboard::decode_contents(&payload) {
+                    let _ = self.clipboard_in.send(ClipboardIn::Contents(copied));
                 }
             }
             _ => {}
@@ -576,6 +592,13 @@ impl App {
         self.injector.key(self.swapped(code), down);
     }
 
+    /// How to wake this computer over the network.
+    fn send_wake_address(&self, link: &Option<Arc<Link>>) {
+        if let (Some(link), Some(mac)) = (link, presence::mac_address()) {
+            link.send_wake_address(mac);
+        }
+    }
+
     /// Where this computer's displays are, for the peer and the remote controls.
     fn send_displays(&self, link: Option<Arc<Link>>) {
         let Some(link) = link.filter(|l| l.is_connected()) else { return };
@@ -610,6 +633,7 @@ impl App {
         match event {
             Event::Connected { name, .. } => {
                 info!("connected to {name}");
+                self.send_wake_address(&self.link());
                 self.send_displays(self.link());
                 {
                     let mut s = self.state.lock().unwrap();
@@ -661,6 +685,7 @@ impl App {
                 self.return_to_local(true);
                 self.state.lock().unwrap().mode = Mode::Controlled;
                 *self.mac_keys.lock().unwrap() = MacKeys::default();
+                presence::wake_display();
                 self.injector.begin();
                 self.refresh();
             }
@@ -692,9 +717,12 @@ impl App {
             Event::VideoFrame { payload, .. } => viewer::frame(payload),
             Event::Clipboard(payload) => {
                 if self.config.lock().unwrap().share_clipboard {
+                    if let Some(notice) = clipboard::decode_files_too_large(&payload) {
+                        dialog::note("KVM", &notice);
+                    }
                     let message = match clipboard::decode_files(&payload) {
                         Some((transfer, names)) => Some(ClipboardIn::Files { transfer, names }),
-                        None => clipboard::decode_text(&payload).map(ClipboardIn::Text),
+                        None => clipboard::decode_contents(&payload).map(ClipboardIn::Contents),
                     };
                     if let Some(message) = message {
                         let _ = self.clipboard_in.send(message);
@@ -707,6 +735,7 @@ impl App {
             Event::LockRequested => {
                 if self.config.lock().unwrap().lock_together {
                     self.return_to_local(true); // nothing to control on a locked screen
+                    *self.locked_by_peer.lock().unwrap() = Some(Instant::now());
                     self.injector.lock_screen();
                 }
             }
@@ -850,8 +879,8 @@ impl App {
 
     // MARK: Clipboard
 
-    /// Sends what is copied here while connected (polled: Windows' change notifications need
-    /// a window), and sets what arrives from the peer.
+    /// Sends what is copied here to the connected peer and remote controls, and sets what
+    /// arrives from them (which isn't passed on).
     fn clipboard_loop(&self) {
         let Some(incoming) = self.clipboard_rx.lock().unwrap().take() else { return };
         let mut board = match kvm_platform::clipboard::Clipboard::new() {
@@ -862,18 +891,15 @@ impl App {
             }
         };
         let cache = crate::config::clipboard_dir();
-        let mut last_text = board.text();
-        let mut last_files = board.files();
         // Files copied on the peer: announced, and the transfers whose files are all here.
         let mut offered: Option<(u64, Vec<String>)> = None;
         let mut arrived = std::collections::HashSet::new();
         loop {
             while let Ok(message) = incoming.try_recv() {
                 match message {
-                    ClipboardIn::Text(text) => {
-                        board.set_text(&text);
-                        last_text = Some(text); // not sent back
-                        last_files = None;
+                    ClipboardIn::Contents(copied) => {
+                        offered = None; // copied later than those files
+                        board.set(&copied);
                     }
                     ClipboardIn::Files { transfer, names } => {
                         remove_cached_except(&cache, transfer);
@@ -886,38 +912,31 @@ impl App {
                 if let Some((transfer, names)) = &offered
                     && arrived.contains(transfer)
                 {
-                    let paths: Vec<PathBuf> = names.iter().map(|n| cache.join(transfer.to_string()).join(n)).collect();
-                    board.set_files(&paths);
-                    info!("{} copied item(s) from the peer ready to paste", paths.len());
-                    last_files = Some(paths);
-                    last_text = board.text();
+                    let files: Vec<PathBuf> = names.iter().map(|n| cache.join(transfer.to_string()).join(n)).collect();
+                    info!("{} copied item(s) from the peer ready to paste", files.len());
+                    board.set(&Copied { files, ..Default::default() });
                     offered = None;
                 }
             }
             std::thread::sleep(Duration::from_millis(300));
-            let share = self.config.lock().unwrap().share_clipboard;
-            let connected = self.state.lock().unwrap().connected;
-            let files = board.files();
-            if files != last_files {
-                last_files = files.clone();
-                last_text = board.text();
-                if let (true, true, Some(files), Some(link)) = (share, connected, files, self.link()) {
-                    self.share_copied_files(&link, files);
+            if !board.changed() || !self.config.lock().unwrap().share_clipboard {
+                continue;
+            }
+            let peer = self.link().filter(|l| l.is_connected());
+            let remotes = self.remotes.lock().unwrap().clone().filter(|l| l.is_connected());
+            if peer.is_none() && remotes.is_none() {
+                continue;
+            }
+            let Some(copied) = board.read() else { continue };
+            if !copied.files.is_empty() {
+                if let Some(link) = peer {
+                    self.share_copied_files(&link, copied.files);
                 }
-                continue;
-            }
-            if last_files.is_some() {
-                continue; // files on the clipboard: their names as text aren't worth sending
-            }
-            let now = board.text();
-            if now == last_text {
-                continue;
-            }
-            last_text = now.clone();
-            if let (true, true, Some(text), Some(link)) = (share, connected, now, self.link())
-                && !text.is_empty()
-            {
-                link.send_clipboard(clipboard::encode_text(&text));
+            } else if let Some(payload) = clipboard::encode_contents(&copied) {
+                let _rt = self.rt.enter();
+                for link in [peer, remotes].into_iter().flatten() {
+                    link.send_clipboard(payload.clone());
+                }
             }
         }
     }
@@ -1006,9 +1025,51 @@ impl App {
         }
     }
 
+    /// Who uses this computer, on screen with a way to end it.
+    fn update_indicator(&self) {
+        let viewed_by_remote = self.screen.lock().unwrap().as_ref().map(|share| share.remote);
+        let remote_name = self.remote_name();
+        let s = self.state.lock().unwrap();
+        let what = |controlling: bool, viewing: bool| match (controlling, viewing) {
+            (true, true) => Some("is controlling and viewing this computer"),
+            (true, false) => Some("is controlling this computer"),
+            (false, true) => Some("is viewing this screen"),
+            (false, false) => None,
+        };
+        let peer = s.peer_name.clone().unwrap_or_else(|| "The other computer".into());
+        let notices = if self.config.lock().unwrap().show_indicator {
+            [
+                (TAKE_BACK, peer, what(s.mode == Mode::Controlled, viewed_by_remote == Some(false))),
+                (TAKE_BACK_REMOTE, remote_name, what(s.remote_controlling.is_some(), viewed_by_remote == Some(true))),
+            ]
+            .into_iter()
+            .filter_map(|(id, name, what)| Some(indicator::Notice { id: id.into(), text: format!("{name} {}", what?) }))
+            .collect()
+        } else {
+            Vec::new()
+        };
+        drop(s);
+        let me = self.me.clone();
+        indicator::show(notices, Arc::new(move |id| {
+            if let Some(app) = me.upgrade() {
+                app.menu(id);
+            }
+        }));
+    }
+
+    /// The user here wants this computer back from the peer, or from a remote control.
+    fn take_back(&self, remote: bool) {
+        let link = if remote { self.remotes.lock().unwrap().clone() } else { self.link() };
+        let _rt = self.rt.enter();
+        if link.is_some_and(|l| l.take_back()) {
+            info!("took this computer back");
+        }
+    }
+
     /// Rebuilds the tray menu from the current state (and follows it with the microphone).
     fn refresh(&self) {
         self.update_microphone();
+        self.update_indicator();
         let config = self.config.lock().unwrap().clone();
         let status = self.status();
         let hotkey = kvm_platform::Hotkey::from(config.hotkey).label();
@@ -1018,7 +1079,7 @@ impl App {
         if config.peer_id.is_some() {
             menu.push(match s.mode {
                 Mode::Controlling => MenuEntry::item("control", format!("Return to This Computer\t{hotkey}")),
-                Mode::Controlled => MenuEntry::disabled(format!("Controlled by {peer}")),
+                Mode::Controlled => MenuEntry::item(TAKE_BACK, format!("Take This Computer Back From {peer}")),
                 Mode::Local => MenuEntry::Item {
                     id: "control".into(),
                     label: format!("Control {peer}\t{hotkey}"),
@@ -1026,6 +1087,9 @@ impl App {
                     checked: None,
                 },
             });
+        }
+        if let Some(remote) = &s.remote_controlling {
+            menu.push(MenuEntry::item(TAKE_BACK_REMOTE, format!("Take This Computer Back From {remote}")));
         }
         menu.push(MenuEntry::Separator);
 
@@ -1101,6 +1165,9 @@ impl App {
         menu.push(MenuEntry::check("clipboard", "Share Clipboard", config.share_clipboard));
         menu.push(MenuEntry::check("swap", "Mac's Command Key Is Ctrl", config.swap_ctrl_cmd));
         menu.push(MenuEntry::check("lock", "Lock Both Screens Together", config.lock_together));
+        if cfg!(target_os = "linux") {
+            menu.push(MenuEntry::check("indicator", "Show Who Is Using This Computer", config.show_indicator));
+        }
         if microphone::supported() {
             menu.push(MenuEntry::check("microphone", "Send Microphone While Controlling", config.send_microphone));
         }
@@ -1162,6 +1229,9 @@ impl Delegate for App {
     }
 
     fn screen_locked(&self) {
+        if self.locked_by_peer.lock().unwrap().is_some_and(|t| t.elapsed() < LOCK_ECHO) {
+            return;
+        }
         let connected = self.state.lock().unwrap().connected;
         if connected && self.config.lock().unwrap().lock_together && let Some(link) = self.link() {
             info!("screen locked: locking the peer too");
@@ -1178,13 +1248,14 @@ impl Delegate for App {
                 self.set_pairing_mode(on);
             }
             "unpair" => self.unpair(),
-            "clipboard" | "swap" | "lock" | "view-only" | "microphone" => {
+            "clipboard" | "swap" | "lock" | "view-only" | "microphone" | "indicator" => {
                 let mut config = self.config.lock().unwrap();
                 let setting = match id {
                     "clipboard" => &mut config.share_clipboard,
                     "swap" => &mut config.swap_ctrl_cmd,
                     "view-only" => &mut config.view_only,
                     "microphone" => &mut config.send_microphone,
+                    "indicator" => &mut config.show_indicator,
                     _ => &mut config.lock_together,
                 };
                 *setting = !*setting;
@@ -1192,6 +1263,8 @@ impl Delegate for App {
                 drop(config);
                 self.refresh();
             }
+            TAKE_BACK => self.take_back(false),
+            TAKE_BACK_REMOTE => self.take_back(true),
             "update" => updater::check_now(),
             "send-files" => {
                 if let Some(app) = self.me.upgrade() {
@@ -1217,12 +1290,14 @@ impl Delegate for App {
                 }
             }
             "stop-sharing" => {
-                let stopped = self.screen.lock().unwrap().take();
-                drop(stopped);
-                self.refresh();
+                // Tells the viewer, which would otherwise wait for more.
+                let remote = self.screen.lock().unwrap().as_ref().map(|share| share.remote);
+                if let Some(remote) = remote {
+                    self.take_back(remote);
+                }
             }
             "copy-id" => {
-                let _ = self.clipboard_in.send(ClipboardIn::Text(self.node.id().to_string()));
+                let _ = self.clipboard_in.send(ClipboardIn::Contents(Copied { text: Some(self.node.id().to_string()), ..Default::default() }));
             }
             "pair-clipboard" => {
                 let text = kvm_platform::clipboard::Clipboard::new().ok().and_then(|mut c| c.text()).unwrap_or_default();

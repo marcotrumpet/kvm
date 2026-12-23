@@ -25,6 +25,8 @@ pub struct Config {
     /// This computer's microphone goes to the Mac while controlling it ("KVM Microphone"
     /// there, for calls).
     pub send_microphone: bool,
+    /// A panel says who is using this computer, with a button to take it back (Linux).
+    pub show_indicator: bool,
     pub hotkey: HotkeyConfig,
 }
 
@@ -39,6 +41,7 @@ impl Default for Config {
             lock_together: true,
             view_only: false,
             send_microphone: false,
+            show_indicator: true,
             hotkey: HotkeyConfig::from(Hotkey::DEFAULT),
         }
     }
