@@ -86,7 +86,8 @@ The app needs Accessibility and Input Monitoring, plus Screen Recording to share
 A remote control for a Mac: its screen, the touch screen as a trackpad (or direct touch on the
 picture), the on-screen keyboard (typed text arrives right whatever the Mac's layout, plus a
 bar with esc, tab, arrows and sticky ⌃⌥⌘⇧, and common shortcuts while ⌘ is on; on an iPhone
-the controls make way while typing and the picture zooms in on the pointer), and on iPad a hardware keyboard and a mouse or
+the controls make way while typing and the picture zooms in on the pointer; it comes up by
+itself when a text field on the Mac is clicked, and goes away when the focus leaves it), and on iPad a hardware keyboard and a mouse or
 trackpad (pointer locked). The eye button (or Settings > View only) just watches: the Mac
 isn't controlled until it's turned off. It is paired next to the Mac's other computer, not
 instead of it.

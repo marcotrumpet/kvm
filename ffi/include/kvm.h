@@ -24,7 +24,7 @@ enum {
     KVM_EV_CONSUMER = 12,     // a = USB HID consumer usage (page 0x0C), flag = down
     KVM_EV_WHEEL = 13,        // mouse wheel notches: a = dx, b = dy
     KVM_EV_VIDEO_REQUESTED = 14, // start (or update) streaming: a = display << 32 | max_width << 16 | max_height,
-                                 // b = draws_cursor << 60 | text_size << 58 | audio << 57 | hevc << 56 | fit_host << 48
+                                 // b = text_focus << 61 | draws_cursor << 60 | text_size << 58 | audio << 57 | hevc << 56 | fit_host << 48
                                  //     | prefer << 40 | fps << 32 | kbps
     KVM_EV_VIDEO_STOPPED = 15,
     KVM_EV_KEYFRAME_REQUESTED = 16,
@@ -53,6 +53,8 @@ enum {
                               // a = height << 48 | width << 32 | hot_y << 16 | hot_x (hotspot in its
                               // pixels, size in the peer's points), b = display_height << 48 |
                               // display_width << 32 | shape (the display shown, in points)
+    KVM_EV_TEXT_FOCUS = 48,   // viewing with codecs bit 2 and controlling: flag = the peer's keyboard
+                              // focus is in a text field, a = 1 if it is a password field
     // File transfers; `id` is the transfer id (decimal). For receive events, flag = the
     // files were copied on the peer (cached for pasting in <clipboard dir>/<id>/).
     KVM_EV_FILE_SEND_PROGRESS = 31,    // a = bytes sent, b = total
@@ -133,7 +135,8 @@ void kvm_send_gesture(const KvmNode *node, uint8_t kind, uint8_t phase, int32_t 
 // fit_host: re-lay out the host's main display instead of scaling: 1 at max_width x max_height,
 // 2 at that aspect ratio but the host's own pixel count, 3 an extra display of that shape
 // next to the host's own (0: off). codecs: bit 0 = the viewer decodes HEVC; bit 1 = it draws
-// the host's pointer itself (KVM_EV_CURSOR, KVM_EV_CURSOR_IMAGE). audio: also
+// the host's pointer itself (KVM_EV_CURSOR, KVM_EV_CURSOR_IMAGE); bit 2 = it wants to know
+// when a text field has the keyboard focus (KVM_EV_TEXT_FOCUS), to show a keyboard. audio: also
 // stream the host's sound (KVM_EV_AUDIO). text_size: how big the host draws its main display
 // while viewed: 0 default, 1 smaller (80%), 2 larger (125%), 3 largest (150%).
 // Calling again while streaming updates the stream in place.
@@ -156,6 +159,11 @@ bool kvm_send_cursor(const KvmNode *node, uint16_t x, uint16_t y, bool visible, 
 void kvm_send_cursor_image(const KvmNode *node, uint32_t shape, uint16_t hot_x, uint16_t hot_y,
                            uint16_t width, uint16_t height, uint16_t display_width,
                            uint16_t display_height, const uint8_t *png, size_t len); // copies png
+// While viewed by a peer that wants text focus (codecs bit 2) and controlled by it: say whether
+// the keyboard focus is in a text field, when that changes, on KVM_EV_VIDEO_REQUESTED and on
+// KVM_EV_ENTERED. kvm_send_text_focus drops it while kvm_text_focus_wanted is false.
+bool kvm_text_focus_wanted(const KvmNode *node);
+void kvm_send_text_focus(const KvmNode *node, bool editing, bool secure);
 void kvm_microphone_send(const KvmNode *node, const uint8_t *data, size_t len); // while controlling; like kvm_audio_send
 
 // Lock, wake and take back.

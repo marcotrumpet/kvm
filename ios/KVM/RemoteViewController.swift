@@ -192,6 +192,7 @@ final class RemoteViewController: UIViewController {
             if let direct, !direct { parts.append("relayed") }
             self?.info.text = parts.joined(separator: " · ")
         }.store(in: &cancellables)
+        model.textFocus.sink { [weak self] in self?.textFocusChanged($0) }.store(in: &cancellables)
         model.$displays.receive(on: RunLoop.main).sink { [weak self] _ in
             self?.updateDisplayMenu()
             self?.updateResolutionMenu()
@@ -339,6 +340,7 @@ final class RemoteViewController: UIViewController {
         params.textSize = Prefs.textSize
         params.hevc = VideoFrames.decodesHEVC
         params.audio = sound
+        params.textFocus = Prefs.autoKeyboard
         model.view(params) { [weak self] data in
             DispatchQueue.main.async { self?.enqueue(data) }
         } cursor: { [weak self] change in
@@ -1048,10 +1050,28 @@ final class RemoteViewController: UIViewController {
             showHint("View only is on: tap the eye to control the computer")
             return
         }
+        keyboardForField = false // the user's choice: a text field doesn't put it away
         if keyboard.isFirstResponder {
             _ = keyboard.resignFirstResponder()
         } else {
             keyboard.becomeFirstResponder()
+        }
+    }
+
+    /// The on-screen keyboard came up because a text field on the computer took the focus,
+    /// so it goes away again when the focus leaves text fields.
+    private var keyboardForField = false
+
+    /// The computer's keyboard focus went into a text field or out of one
+    /// (`Prefs.autoKeyboard`). Not with a hardware keyboard, which types already.
+    private func textFocusChanged(_ focus: AppModel.TextFocus) {
+        guard Prefs.autoKeyboard, controlling, view.window != nil, presentedViewController == nil else { return }
+        if focus.editing {
+            guard !keyboard.isFirstResponder, GCKeyboard.coalesced == nil else { return }
+            keyboardForField = keyboard.becomeFirstResponder()
+        } else if keyboardForField {
+            keyboardForField = false
+            if keyboard.isFirstResponder { _ = keyboard.resignFirstResponder() }
         }
     }
 
@@ -1707,6 +1727,13 @@ enum Prefs {
             return CGPoint(x: v[0], y: v[1])
         }
         set { defaults.set(newValue.map { [Double($0.x), Double($0.y)] }, forKey: "barPosition") }
+    }
+
+    /// Bring up the on-screen keyboard when a text field on the computer takes the focus,
+    /// and put it away when the focus leaves (Macs with KVM 0.26 or later).
+    static var autoKeyboard: Bool {
+        get { defaults.object(forKey: "autoKeyboard") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "autoKeyboard") }
     }
 
     static var screenOn: Bool {

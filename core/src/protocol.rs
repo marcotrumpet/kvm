@@ -135,6 +135,11 @@ pub enum Control {
     /// From the controlled side: its user took the machine back. Stop controlling and
     /// viewing it.
     TakeBack,
+    /// Host to a viewer that asked for it (`video::TEXT_FOCUS`), while that viewer controls
+    /// the host: whether the keyboard focus is in a text field (`editing`), and whether that
+    /// field is for a password (`secure`). Sent when it changes, and again when viewing
+    /// starts or control is taken. Never sent to other peers, which couldn't decode it.
+    TextFocus { editing: bool, secure: bool },
 }
 
 pub const GESTURE_MAGNIFY: u8 = 0;
@@ -259,6 +264,16 @@ mod tests {
             let decoded: Control = postcard::from_bytes(&frame[4..]).unwrap();
             assert_eq!(decoded, msg);
         }
+    }
+
+    #[test]
+    fn text_focus_is_last_so_earlier_controls_keep_their_encoding() {
+        assert_eq!(postcard::to_stdvec(&Control::Hello { version: 1, name: String::new() }).unwrap()[0], 0);
+        assert_eq!(postcard::to_stdvec(&Control::TakeBack).unwrap(), [21]);
+        let focus = Control::TextFocus { editing: true, secure: false };
+        let bytes = postcard::to_stdvec(&focus).unwrap();
+        assert_eq!(bytes, [22, 1, 0]);
+        assert_eq!(postcard::from_bytes::<Control>(&bytes).unwrap(), focus);
     }
 
     #[test]

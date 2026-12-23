@@ -654,6 +654,8 @@ final class PeerLink {
             viewer.handle(cursor: position)
         case .cursorImage(let image):
             viewer.handle(cursorImage: image)
+        case .textFocus:
+            break // this Mac's viewer has a hardware keyboard: it doesn't ask
         case .audio(let data):
             if Settings.viewerAudio { audio.handle(data) }
         case .microphone(let data):

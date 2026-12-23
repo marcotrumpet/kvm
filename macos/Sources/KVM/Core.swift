@@ -50,6 +50,9 @@ enum CoreEvent {
     case cursor(RemoteCursorPosition)
     /// While viewing with `VideoParams.drawsCursor`: what the peer's pointer looks like.
     case cursorImage(RemoteCursorImage)
+    /// While viewing with `VideoParams.textFocus` and controlling: whether the peer's
+    /// keyboard focus is in a text field, and whether that is a password field.
+    case textFocus(editing: Bool, secure: Bool)
 }
 
 /// Machine-level events: discovery on this network and pairing. Background thread.
@@ -85,6 +88,9 @@ struct VideoParams: Equatable {
     /// The viewer draws the host's pointer itself (`CoreEvent.cursor`), so the host leaves
     /// it out of the picture. Hosts that predate it keep it in the picture.
     var drawsCursor = true
+    /// The viewer wants to know when a text field has the keyboard focus
+    /// (`CoreEvent.textFocus`), to show its on-screen keyboard. Hosts that predate it ignore it.
+    var textFocus = false
 }
 
 /// The resolution the host's main display has while viewed, relative to its default (see
@@ -384,7 +390,7 @@ final class Core {
     func requestVideo(_ p: VideoParams) {
         kvm_video_request(node, UInt16(clamping: p.maxWidth), UInt16(clamping: p.maxHeight),
                           UInt8(clamping: p.fps), UInt32(clamping: p.bitrateKbps), UInt8(p.prefer.rawValue), p.display,
-                          p.fitHost.rawValue, (p.hevc ? 1 : 0) | (p.drawsCursor ? 2 : 0), p.audio, p.textSize.rawValue)
+                          p.fitHost.rawValue, (p.hevc ? 1 : 0) | (p.drawsCursor ? 2 : 0) | (p.textFocus ? 4 : 0), p.audio, p.textSize.rawValue)
     }
 
     /// While the peer views this screen: whether it draws the pointer itself and positions
@@ -408,6 +414,13 @@ final class Core {
                                   u16(image.displaySize.width), u16(image.displaySize.height), base, raw.count)
         }
     }
+
+    /// While the peer views this screen, asked for text focus and controls this machine.
+    var textFocusWanted: Bool { kvm_text_focus_wanted(node) }
+
+    /// Whether the keyboard focus is in a text field (and a password field), for a peer that
+    /// asked for it; dropped unless `textFocusWanted`.
+    func sendTextFocus(editing: Bool, secure: Bool) { kvm_send_text_focus(node, editing, secure) }
 
     /// While the peer views this screen with audio: one encoded packet.
     func sendAudio(_ data: Data) {
@@ -544,7 +557,7 @@ private extension CoreEvent {
                 fitHost: HostFit(rawValue: UInt8(truncatingIfNeeded: e.b >> 48)) ?? .off,
                 hevc: (e.b >> 56) & 1 == 1, audio: (e.b >> 57) & 1 == 1,
                 textSize: TextSize(rawValue: UInt8(truncatingIfNeeded: (e.b >> 58) & 3)) ?? .standard,
-                drawsCursor: (e.b >> 60) & 1 == 1))
+                drawsCursor: (e.b >> 60) & 1 == 1, textFocus: (e.b >> 61) & 1 == 1))
         case KVM_EV_VIDEO_STOPPED: self = .videoStopped
         case KVM_EV_KEYFRAME_REQUESTED: self = .keyframeRequested
         case KVM_EV_VIDEO_FRAME:
@@ -567,6 +580,7 @@ private extension CoreEvent {
         case KVM_EV_WAKE_ADDRESS: self = .wakeAddress(e.data.map { Data(bytes: $0, count: e.data_len) } ?? Data())
         case KVM_EV_TAKEN_BACK: self = .takenBack
         case KVM_EV_MICROPHONE: self = .microphone(e.data.map { Data(bytes: $0, count: e.data_len) } ?? Data())
+        case KVM_EV_TEXT_FOCUS: self = .textFocus(editing: e.flag, secure: e.a & 1 == 1)
         case KVM_EV_CURSOR:
             self = .cursor(RemoteCursorPosition(
                 x: Double(UInt16(truncatingIfNeeded: e.a)) / 65535, y: Double(UInt16(truncatingIfNeeded: e.a >> 16)) / 65535,
