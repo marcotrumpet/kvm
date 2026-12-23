@@ -13,6 +13,7 @@ struct SettingsView: View {
     @AppStorage("sound") private var sound = true
     @AppStorage("sendMicrophone") private var sendMicrophone = false
     @AppStorage("viewOnly") private var viewOnly = false
+    @AppStorage("autoKeyboard") private var autoKeyboard = true
     @State private var tipsReset = false
     private let lastResolution = Prefs.lastDefaultResolution
 
@@ -34,10 +35,11 @@ struct SettingsView: View {
                             Image(systemName: "hare")
                         }
                     }
+                    Toggle("Show the keyboard in text fields", isOn: $autoKeyboard)
                 } header: {
                     Text("Control")
                 } footer: {
-                    Text("Trackpad moves the pointer like a laptop's trackpad; direct touch clicks where you tap on the picture. Pointer speed is for trackpad mode and for a mouse or trackpad connected to an iPad.")
+                    Text("Trackpad moves the pointer like a laptop's trackpad; direct touch clicks where you tap on the picture. Pointer speed is for trackpad mode and for a mouse or trackpad connected to an iPad. The keyboard comes up when you click a text field on a Mac, and goes away when you click elsewhere; not with a hardware keyboard, or in apps that don't tell macOS where typing goes.")
                 }
 
                 Section {

@@ -105,6 +105,9 @@ pub enum Event {
     Cursor { x: u16, y: u16, visible: bool, shape: u32, pending_dx: i64, pending_dy: i64 },
     /// While viewing with `video::DRAWS_CURSOR`: what the peer's pointer looks like.
     CursorImage(CursorImage),
+    /// While viewing with `video::TEXT_FOCUS` and controlling: whether the peer's keyboard
+    /// focus is in a text field, and whether it is a password field.
+    TextFocus { editing: bool, secure: bool },
 }
 
 pub(crate) type EventTx = mpsc::UnboundedSender<Event>;
@@ -158,6 +161,8 @@ struct Shared {
     motion: Mutex<TxMotion>,
     /// The peer views our screen and draws our pointer itself (`video::DRAWS_CURSOR`).
     peer_draws_cursor: AtomicBool,
+    /// The peer views our screen and wants to know about text fields (`video::TEXT_FOCUS`).
+    peer_wants_text_focus: AtomicBool,
     cursor_seq: AtomicU64,
     /// Newest `Cursor::seq` received, to drop reordered positions.
     last_cursor_seq: AtomicU64,
@@ -241,6 +246,7 @@ impl Session {
             control_tx,
             motion: Mutex::default(),
             peer_draws_cursor: AtomicBool::new(false),
+            peer_wants_text_focus: AtomicBool::new(false),
             cursor_seq: AtomicU64::new(0),
             last_cursor_seq: AtomicU64::new(0),
             controlling: AtomicBool::new(false),
@@ -500,6 +506,23 @@ impl Session {
         });
     }
 
+    /// While the peer views our screen, asked for `video::TEXT_FOCUS` and controls this
+    /// machine: whether text focus should be sent (with [`Session::send_text_focus`]).
+    pub fn text_focus_wanted(&self) -> bool {
+        self.shared.hosting.load(Ordering::Acquire)
+            && self.shared.peer_wants_text_focus.load(Ordering::Acquire)
+            && self.shared.rx.lock().unwrap().controlled
+    }
+
+    /// Whether our keyboard focus is in a text field (and a password field), for a peer
+    /// that asked for it. Send it when it changes, on [`Event::VideoRequested`] and on
+    /// [`Event::Entered`]; dropped while [`Session::text_focus_wanted`] is false.
+    pub fn send_text_focus(&self, editing: bool, secure: bool) {
+        if self.text_focus_wanted() {
+            self.shared.send(Control::TextFocus { editing, secure });
+        }
+    }
+
     /// Sends one encoded audio packet while the peer views our screen. Dropped when the
     /// path carries no datagrams: late sound is worse than none.
     pub fn send_audio(&self, payload: Vec<u8>) {
@@ -664,12 +687,14 @@ async fn control_loop(shared: Arc<Shared>, mut recv: RecvStream) {
             }
             Control::VideoStart(params) => {
                 shared.peer_draws_cursor.store(params.codecs & video::DRAWS_CURSOR != 0, Ordering::Release);
+                shared.peer_wants_text_focus.store(params.codecs & video::TEXT_FOCUS != 0, Ordering::Release);
                 shared.hosting.store(true, Ordering::Release);
                 let _ = events.send(Event::VideoRequested(params));
                 start_rate_control(&shared, params.bitrate_kbps);
             }
             Control::VideoStop => {
                 shared.peer_draws_cursor.store(false, Ordering::Release);
+                shared.peer_wants_text_focus.store(false, Ordering::Release);
                 if shared.hosting.swap(false, Ordering::AcqRel) {
                     stop_rate_control(&shared);
                     let _ = events.send(Event::VideoStopped);
@@ -728,6 +753,11 @@ async fn control_loop(shared: Arc<Shared>, mut recv: RecvStream) {
                 let was_viewing = shared.viewing.swap(false, Ordering::AcqRel);
                 if was_controlling || was_viewing {
                     let _ = events.send(Event::TakenBack);
+                }
+            }
+            Control::TextFocus { editing, secure } => {
+                if shared.viewing.load(Ordering::Acquire) && shared.controlling.load(Ordering::Acquire) {
+                    let _ = events.send(Event::TextFocus { editing, secure });
                 }
             }
             Control::Hello { .. } => warn!("unexpected hello mid-session"),

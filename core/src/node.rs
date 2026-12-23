@@ -676,6 +676,16 @@ impl Link {
         self.with(|s| s.send_cursor_image(image))
     }
 
+    /// See [`Session::text_focus_wanted`].
+    pub fn text_focus_wanted(&self) -> bool {
+        self.session().is_some_and(|s| s.text_focus_wanted())
+    }
+
+    /// See [`Session::send_text_focus`].
+    pub fn send_text_focus(&self, editing: bool, secure: bool) {
+        self.with(|s| s.send_text_focus(editing, secure))
+    }
+
     pub fn send_microphone(&self, payload: Vec<u8>) {
         self.with(|s| s.send_microphone(payload))
     }

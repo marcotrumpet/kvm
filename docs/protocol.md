@@ -39,7 +39,9 @@ gesture events).
 `Lock` (the sender's screen locked; the receiver locks too if its user wants that) ·
 `WakeAddress(mac)` (6 bytes, for Wake-on-LAN) · `TakeBack` (from the controlled
 side: its user took the machine back; the receiver stops controlling and viewing it, and
-the sender has already released its input and stopped sharing).
+the sender has already released its input and stopped sharing) ·
+`TextFocus{editing, secure}` (host to a viewer that set `VideoParams.codecs` bit 2 and
+controls it: see Text focus below).
 
 The receiver only injects input between `Enter` and `Leave`, tracks what it holds down, and
 drops key-ups for keys it never pressed. `Leave` releases everything still held.
@@ -104,6 +106,16 @@ it moves smoothly whatever the video does:
 
 Both are sent only to viewers that set the bit, so older viewers never see them. At the
 login window a macOS host keeps drawing the pointer into the picture.
+
+### Text focus
+
+A viewer with an on-screen keyboard sets bit 2 of `VideoParams.codecs` (`TEXT_FOCUS`). While
+it views and controls the host, the host sends `Control::TextFocus { editing, secure }`
+when its keyboard focus goes into a text field (`editing`; `secure` for a password field),
+leaves text fields, or moves to another text field, and again on `VideoStart` and `Enter`
+so a viewer joining late knows where it is. The viewer may bring up its keyboard while
+`editing`, and put it away when it isn't. `TextFocus` is the last `Control` variant, sent
+only to viewers that set the bit: hosts and viewers that predate it never see one.
 
 ### Clipboard
 

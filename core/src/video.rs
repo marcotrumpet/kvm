@@ -76,6 +76,9 @@ pub struct VideoParams {
     /// (`DRAWS_CURSOR`) isn't a codec: the viewer draws the host's pointer itself from
     /// `Datagram::Cursor` and `CursorImage`, so the host may leave it out of the picture.
     /// Hosts that predate it ignore the bit and keep drawing the pointer into the picture.
+    /// Bit 2 (`TEXT_FOCUS`) isn't one either: while the viewer controls the host, the host
+    /// says when a text field gets or loses the keyboard focus (`Control::TextFocus`), so a
+    /// touch screen can show its keyboard. Hosts that predate it ignore the bit.
     pub codecs: u8,
     /// Also stream the host's sound (as `Datagram::Audio`).
     pub audio: bool,
@@ -87,6 +90,7 @@ pub struct VideoParams {
 /// `VideoParams::codecs` bits.
 pub const CODEC_HEVC: u8 = 1 << 0;
 pub const DRAWS_CURSOR: u8 = 1 << 1;
+pub const TEXT_FOCUS: u8 = 1 << 2;
 
 pub const TEXT_SIZE_DEFAULT: u8 = 0;
 /// 80% of the default size: more room.

@@ -52,6 +52,16 @@ final class AppModel: ObservableObject {
     /// `selectedDisplay` is changing because the pointer went there.
     private var followingPointer = false
 
+    /// The computer's keyboard focus went into a text field or out of one, or to another
+    /// text field, while viewing it with `VideoParams.textFocus` and controlling it. Main thread.
+    let textFocus = PassthroughSubject<TextFocus, Never>()
+
+    struct TextFocus: Equatable {
+        var editing: Bool
+        /// A password field.
+        var secure: Bool
+    }
+
     let core: Core?
     let startError: String?
     /// Set while viewing; called on the core's thread with each encoded frame. Boxed in a
@@ -355,6 +365,11 @@ final class AppModel: ObservableObject {
             cursorSink.withLock { $0 }?.send(.image(image))
         case .audio(let data):
             if videoParams?.audio == true { audio.handle(data) }
+        case .textFocus(let editing, let secure):
+            DispatchQueue.main.async { [self] in
+                guard videoParams?.textFocus == true else { return }
+                textFocus.send(TextFocus(editing: editing, secure: secure))
+            }
         case .takenBack:
             DispatchQueue.main.async { [self] in
                 message = "\(active?.name ?? "The computer") took back control."

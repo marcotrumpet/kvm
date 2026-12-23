@@ -23,6 +23,8 @@ final class RemoteHost {
     private let clipboard: ClipboardSync
     private let controlled = OSAllocatedUnfairLock(initialState: false)
     private let indicator = ControlIndicator(slot: 1)
+    /// Text field focus, for a remote control that brings up its keyboard with it. Main thread.
+    private let focus = FocusWatcher()
 
     /// `core`: a `Core(remotesOf:)` handle.
     init(core: Core) {
@@ -38,6 +40,7 @@ final class RemoteHost {
             state.sharingScreen = $0
             updateIndicator()
         }
+        focus.onChange = { [unowned self] in self.core.sendTextFocus(editing: $0.editing, secure: $0.secure) }
         indicator.onTakeBack = { [unowned self] in
             if self.core.takeBack() { Log.info("took this Mac back from the remote control") }
         }
@@ -68,6 +71,7 @@ final class RemoteHost {
 
     /// Stops screen sharing and drops the connected remote control. Main thread only.
     func stop() {
+        focus.stop()
         screenHost.stop()
         _ = core.setRemotes([])
     }
@@ -102,11 +106,19 @@ final class RemoteHost {
         indicator.update(name: name, controlling: state.controlling, viewing: state.sharingScreen)
     }
 
+    /// Main thread: tells the remote control where the focus is now (it only hears about
+    /// changes otherwise), once it views and controls this Mac.
+    private func sendFocus() {
+        let f = focus.current
+        core.sendTextFocus(editing: f.editing, secure: f.secure)
+    }
+
     private func disconnected() {
         release()
         DispatchQueue.main.async { [self] in
             state.connectedID = nil
             clipboard.connected = false
+            focus.stop()
             screenHost.stop()
         }
     }
@@ -120,6 +132,7 @@ final class RemoteHost {
             injector.begin()
             Wake.display()
             setControlling(true)
+            DispatchQueue.main.async { self.sendFocus() }
         case .left:
             release()
         case .microphone(let data):
@@ -150,9 +163,21 @@ final class RemoteHost {
             DispatchQueue.main.async {
                 self.screenHost.start(params)
                 self.core.sendDisplayList(Displays.encode(Displays.current()))
+                if params.textFocus {
+                    // Only when it starts: the viewer asks again whenever it turns or zooms,
+                    // and repeating where the focus is would bring back a keyboard put away.
+                    guard !self.focus.running else { return }
+                    self.focus.start()
+                    self.sendFocus()
+                } else {
+                    self.focus.stop()
+                }
             }
         case .videoStopped:
-            DispatchQueue.main.async { self.screenHost.stop() }
+            DispatchQueue.main.async {
+                self.focus.stop()
+                self.screenHost.stop()
+            }
         case .keyframeRequested:
             screenHost.requestKeyframe()
         case .videoBitrate(let kbps):
@@ -170,7 +195,7 @@ final class RemoteHost {
             disconnected()
         case .path, .latency, .recovered, .videoFrame, .displayList, .edgeExit, .fileSendProgress, .fileSendDone,
              .fileReceiveProgress, .fileReceived, .fileReceiveFailed, .audio, .lockRequested, .wakeAddress, .takenBack,
-             .cursor, .cursorImage:
+             .cursor, .cursorImage, .textFocus:
             break // a remote control never shares its screen, locks or gets controlled
         }
     }

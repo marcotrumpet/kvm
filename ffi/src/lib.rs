@@ -43,6 +43,7 @@ pub const KVM_EV_TAKEN_BACK: u32 = 44;
 pub const KVM_EV_MICROPHONE: u32 = 45;
 pub const KVM_EV_CURSOR: u32 = 46;
 pub const KVM_EV_CURSOR_IMAGE: u32 = 47;
+pub const KVM_EV_TEXT_FOCUS: u32 = 48;
 pub const KVM_EV_FILE_SEND_PROGRESS: u32 = 31;
 pub const KVM_EV_FILE_SEND_DONE: u32 = 32;
 pub const KVM_EV_FILE_RECEIVE_PROGRESS: u32 = 33;
@@ -315,6 +316,7 @@ fn dispatch(event: &Event, callback: KvmEventCallback, ctx: *mut c_void) {
                 | ((p.audio as i64) << 57)
                 | ((p.codecs as i64 & 1) << 56)
                 | (((p.codecs >> 1) as i64 & 1) << 60)
+                | (((p.codecs >> 2) as i64 & 1) << 61)
                 | ((p.fit_host as i64) << 48)
                 | ((p.prefer as i64) << 40)
                 | ((p.fps as i64) << 32)
@@ -383,6 +385,7 @@ fn dispatch(event: &Event, callback: KvmEventCallback, ctx: *mut c_void) {
             (KVM_EV_WAKE_ADDRESS, 0, 0, false)
         }
         Event::TakenBack => (KVM_EV_TAKEN_BACK, 0, 0, false),
+        Event::TextFocus { editing, secure } => (KVM_EV_TEXT_FOCUS, *secure as i64, 0, *editing),
         Event::Microphone(payload) => {
             data = payload;
             (KVM_EV_MICROPHONE, 0, 0, false)
@@ -784,6 +787,22 @@ pub unsafe extern "C" fn kvm_microphone_send(node: *const KvmNode, data: *const 
 }
 
 /// This machine's screen locked: the peer locks too (KVM_EV_LOCK there).
+/// While a viewer that asked for it (codecs bit 2) controls this machine: whether to send
+/// text focus with kvm_send_text_focus at all.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kvm_text_focus_wanted(node: *const KvmNode) -> bool {
+    let mut wanted = false;
+    with_link(node, |l| wanted = l.text_focus_wanted());
+    wanted
+}
+
+/// Whether the keyboard focus is in a text field (`editing`), and a password field
+/// (`secure`). Dropped unless kvm_text_focus_wanted.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kvm_send_text_focus(node: *const KvmNode, editing: bool, secure: bool) {
+    with_link(node, |l| l.send_text_focus(editing, secure))
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kvm_send_lock(node: *const KvmNode) {
     with_link(node, Link::send_lock)
