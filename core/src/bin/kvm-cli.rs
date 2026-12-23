@@ -65,6 +65,9 @@ enum Command {
         /// Ask for the pointer separately from the picture.
         #[arg(long)]
         cursor: bool,
+        /// Connect as a remote control (iPhone, iPad), which is told about text fields too.
+        #[arg(long)]
+        remote: bool,
         /// Append the frames received to this file, as H.264 (for ffmpeg).
         #[arg(long)]
         save: Option<PathBuf>,
@@ -146,9 +149,9 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|_| "kvm-cli".into())
     });
     let node = Node::bind(&state, host).await?;
-    let (peer, synthetic, bench, view, asked, save, script, send, clip, clip_files, displays, wake_address, exit_after) = match cli.command {
+    let (peer, remote, synthetic, bench, view, asked, save, script, send, clip, clip_files, displays, wake_address, exit_after) = match cli.command {
         Command::Run {
-            peer, synthetic, bench, view, size, fit, text_size, display, audio, cursor, save, script, kbps, send, clip, clip_files,
+            peer, synthetic, bench, view, size, fit, text_size, display, audio, cursor, remote, save, script, kbps, send, clip, clip_files,
             displays, wake_address, exit_after, downloads,
         } => {
             if let Some(dir) = downloads {
@@ -163,11 +166,12 @@ async fn main() -> Result<()> {
                 prefer: 0,
                 display,
                 fit_host: fit,
-                codecs: if cursor { kvm_core::video::DRAWS_CURSOR } else { 0 },
+                codecs: if cursor { kvm_core::video::DRAWS_CURSOR } else { 0 }
+                    | if remote { kvm_core::video::TEXT_FOCUS } else { 0 },
                 audio,
                 text_size,
             };
-            (peer, synthetic, bench, view, asked, save, script, send, clip, clip_files, displays, wake_address, exit_after)
+            (peer, remote, synthetic, bench, view, asked, save, script, send, clip, clip_files, displays, wake_address, exit_after)
         }
         Command::Id => {
             println!("{}", node.id());
@@ -180,7 +184,7 @@ async fn main() -> Result<()> {
     };
     println!("me:   {}\npeer: {peer}", node.id());
 
-    let (link, mut events) = node.link(peer);
+    let (link, mut events) = if remote { node.dial(peer) } else { node.link(peer) };
     let link = Arc::new(link);
     let mut started_jobs = false;
     let mut latencies = Vec::new();

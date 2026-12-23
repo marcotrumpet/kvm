@@ -16,7 +16,9 @@ mkdir -p $XDG_CONFIG_HOME/kvm
 viewer=$(tail -1 ids)
 "$cli" --state $XDG_CONFIG_HOME/kvm id > ids
 host=$(tail -1 ids)
-echo "{\"peer_id\": \"$viewer\", \"peer_name\": \"Viewer\", \"lock_together\": false}" > $XDG_CONFIG_HOME/kvm/config.json
+"$cli" --state /tmp/pad --name iPad id > ids
+pad=$(tail -1 ids)
+echo "{\"peer_id\": \"$viewer\", \"peer_name\": \"Viewer\", \"lock_together\": false, \"remotes\": {\"$pad\": \"iPad\"}}" > $XDG_CONFIG_HOME/kvm/config.json
 start() { "$kvm" & app=$!; sleep 2; }
 run() { timeout -s INT "$1" "$cli" --state /tmp/viewer --name Viewer run --peer "$host" "${@:2}" > out 2>&1; }
 
@@ -49,6 +51,14 @@ check "sound" 'grep -q "sound: \(9\|1[01]\)[0-9]* packets/s" out'
 ffmpeg -v error -y -i shown.h264 -update 1 shown.png
 check "picture" '[ "$(identify -format %wx%h shown.png)" = 1920x1080 ]'
 [ $failed = 0 ] || cat out
+
+# An iPad hears whether its clicks went into text: a terminal, then the bare desktop.
+xterm -geometry 80x24+0+0 & term=$!
+sleep 1
+timeout -k 1 -s INT 8 "$cli" --state /tmp/pad --name iPad run --peer "$host" --remote --view 5 \
+    --do "enter; abs 0.1 0.1 0; button 0; wait 600; abs 0.9 0.9 0; button 0; wait 600; leave" > out 2>&1
+kill $term
+check "clicks into text" '[ "$(grep -o "editing: [a-z]*" out | tr "\n" " ")" = "editing: true editing: false " ]'
 
 # The tray menu, there from the start.
 item=$(dbus-send --session --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.ListNames |

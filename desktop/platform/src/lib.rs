@@ -139,14 +139,14 @@ pub mod h264;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use unsupported::{CursorSource, indicator, presence};
+pub use unsupported::{ClickWatch, CursorSource, indicator, presence};
 #[cfg(windows)]
 pub use windows::{Injector, capture, clipboard, dialog, screen, system_proxy, ui, updater, viewer};
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{Injector, capture, clipboard, cursor::CursorSource, dialog, indicator, presence, qr, system_proxy, ui, updater, viewer};
+pub use linux::{Injector, capture, clipboard, cursor::CursorSource, dialog, indicator, presence, qr, system_proxy, text_focus::ClickWatch, ui, updater, viewer};
 #[cfg(all(target_os = "linux", feature = "h264"))]
 pub use linux::screen;
 #[cfg(all(target_os = "linux", not(feature = "h264")))]
@@ -156,4 +156,4 @@ pub use unsupported::screen;
 /// h264 feature, sending the microphone without the opus feature, receiving it on Windows.
 mod unsupported;
 #[cfg(not(any(windows, target_os = "linux")))]
-pub use unsupported::{CursorSource, Injector, capture, clipboard, dialog, indicator, presence, screen, system_proxy, ui, updater, viewer};
+pub use unsupported::{ClickWatch, CursorSource, Injector, capture, clipboard, dialog, indicator, presence, screen, system_proxy, ui, updater, viewer};

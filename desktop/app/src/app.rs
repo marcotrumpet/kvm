@@ -19,7 +19,7 @@ use kvm_platform::mic_feed::MicFeed;
 use kvm_platform::microphone::Microphone;
 use kvm_platform::viewer::{self, ViewerEvent};
 use kvm_platform::{
-    Copied, CursorSource, Delegate, Injector, Input, capture, dialog, indicator, presence, screen, ui, updater,
+    ClickWatch, Copied, CursorSource, Delegate, Injector, Input, capture, dialog, indicator, presence, screen, ui, updater,
 };
 use tokio::runtime::Handle;
 use tracing::{info, warn};
@@ -141,6 +141,8 @@ pub struct App {
     mic_feed: Mutex<Option<MicFeed>>,
     pub(crate) state: Mutex<State>,
     injector: Injector,
+    /// The remote control's clicks, to tell it about the ones into text fields.
+    clicks: ClickWatch,
     /// When the peer last had this screen locked: that isn't passed back.
     locked_by_peer: Mutex<Option<Instant>>,
     /// What was received from the peer, to set on the clipboard thread.
@@ -259,6 +261,7 @@ impl App {
             microphone: Mutex::new(None),
             mic_feed: Mutex::new(MicFeed::new()),
             injector: Injector::default(),
+            clicks: ClickWatch::default(),
             locked_by_peer: Mutex::new(None),
             clipboard_in,
             clipboard_rx: Mutex::new(Some(clipboard_rx)),
@@ -450,7 +453,13 @@ impl App {
             Event::Scroll { dx, dy } if controlling() => self.injector.scroll(dx, dy),
             Event::Wheel { dx, dy } if controlling() => self.injector.wheel(dx, dy),
             Event::Key { code, down } if controlling() => self.replay_key(code, down),
-            Event::Button { button, down } if controlling() => self.injector.button(button, down),
+            Event::Button { button, down } if controlling() => {
+                self.injector.button(button, down);
+                let link = self.remotes.lock().unwrap().clone().filter(|l| button == 0 && l.text_focus_wanted());
+                if let Some(link) = link {
+                    self.clicks.button(down, move |text| link.send_text_focus(text, false));
+                }
+            }
             Event::Consumer { usage, down } if controlling() => self.injector.consumer(usage, down),
             Event::Text(text) if controlling() => self.injector.text(&text),
             Event::PointerAbs { x, y, display } if controlling() => self.injector.warp(x, y, display),

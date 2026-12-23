@@ -35,6 +35,14 @@ impl CursorSource {
     }
 }
 
+/// Whether a click went into a text field isn't told here.
+#[derive(Default)]
+pub struct ClickWatch;
+
+impl ClickWatch {
+    pub fn button(&self, _down: bool, _tell: impl FnOnce(bool) + Send + 'static) {}
+}
+
 /// Saying who uses this computer is left to the tray.
 pub mod indicator {
     use std::sync::Arc;

@@ -20,6 +20,7 @@ pub mod mic;
 pub mod screen;
 #[cfg(feature = "opus")]
 pub mod sound;
+pub mod text_focus;
 pub mod updater;
 pub mod viewer;
 

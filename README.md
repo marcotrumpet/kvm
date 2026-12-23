@@ -87,7 +87,9 @@ A remote control for a Mac: its screen, the touch screen as a trackpad (or direc
 picture), the on-screen keyboard (typed text arrives right whatever the Mac's layout, plus a
 bar with esc, tab, arrows and sticky ⌃⌥⌘⇧, and common shortcuts while ⌘ is on; on an iPhone
 the controls make way while typing and the picture zooms in on the pointer; it comes up by
-itself when a text field on the Mac is clicked, and goes away when the focus leaves it), and on iPad a hardware keyboard and a mouse or
+itself when a text field on the Mac is clicked, and goes away when the focus leaves it; on
+Linux it goes by the pointer over what was clicked, so text that can only be selected opens it
+too), and on iPad a hardware keyboard and a mouse or
 trackpad (pointer locked). The eye button (or Settings > View only) just watches: the Mac
 isn't controlled until it's turned off. It is paired next to the Mac's other computer, not
 instead of it.
