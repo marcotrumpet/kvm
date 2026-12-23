@@ -10,10 +10,10 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use kvm_core::{EndpointId, Event, Link, Node, NodeEvent};
-use kvm_platform::cursor::CursorChange;
+use kvm_platform::cursor::{CursorChange, CursorLook};
 use kvm_platform::edges::{Arrangement, Rect};
 use kvm_platform::screen::ScreenHost;
-use kvm_platform::sound::SystemSound;
+use kvm_platform::sound::{SoundPlayer, SystemSound};
 use kvm_platform::video::{ScreenParams, display_list_json};
 use kvm_platform::mic_feed::MicFeed;
 use kvm_platform::microphone::Microphone;
@@ -69,6 +69,8 @@ enum Entry {
     Hotkey,
     /// Past the side of this desktop: until the pointer comes back past the peer's.
     Edge,
+    /// From its picture in the viewer: until the pointer is pushed out of it.
+    Viewer,
 }
 
 /// One of a peer's displays, from its list.
@@ -147,6 +149,10 @@ pub struct App {
     mac_keys: Mutex<MacKeys>,
     /// Counts display changes, to tell the peers once they settle.
     display_changes: AtomicU32,
+    /// Counts changes of the viewer's size, the same way.
+    viewer_changes: AtomicU32,
+    /// Plays the viewed peer's sound, while there is any.
+    sound: Mutex<Option<SoundPlayer>>,
     /// When a file last went or came.
     last_transfer: Mutex<Option<Instant>>,
 }
@@ -203,6 +209,8 @@ const LOCK_ECHO: Duration = Duration::from_secs(10);
 /// Copied files above this aren't sent ahead (the Mac's default limit).
 const CLIPBOARD_FILE_LIMIT: u64 = 500 * 1024 * 1024;
 
+/// `Confine`'s edges: every one.
+const ALL_EDGES: u8 = 0x0F;
 /// `Confine`'s display for all of them.
 const WHOLE_DESKTOP: u32 = u32::MAX;
 
@@ -223,6 +231,8 @@ pub(crate) struct State {
     pub viewing: Option<EndpointId>,
     /// The picture size last asked of it.
     viewer_size: Option<(u32, u32)>,
+    /// Which of its displays (0: the main one).
+    pub viewer_display: u32,
 }
 
 impl App {
@@ -242,6 +252,7 @@ impl App {
                 remote_controlling: None,
                 viewing: None,
                 viewer_size: None,
+                viewer_display: 0,
             }),
             config: Mutex::new(config),
             peers: Mutex::default(),
@@ -255,6 +266,8 @@ impl App {
             clipboard_rx: Mutex::new(Some(clipboard_rx)),
             mac_keys: Mutex::default(),
             display_changes: AtomicU32::new(0),
+            viewer_changes: AtomicU32::new(0),
+            sound: Mutex::new(None),
             last_transfer: Mutex::new(None),
         })
     }
@@ -589,6 +602,10 @@ impl App {
         self.peer(id)
     }
 
+    fn is_viewing(&self, peer: &Peer) -> bool {
+        self.state.lock().unwrap().viewing == Some(peer.id)
+    }
+
     /// Shows this peer's screen, or closes it if it is shown. One at a time.
     pub(crate) fn toggle_viewer(&self, peer: &Arc<Peer>) {
         let before = self.viewing();
@@ -617,7 +634,11 @@ impl App {
 
     fn open_viewer(&self, peer: &Peer) {
         let Some(app) = self.me.upgrade() else { return };
-        self.state.lock().unwrap().viewing = Some(peer.id);
+        {
+            let mut s = self.state.lock().unwrap();
+            (s.viewing, s.viewer_display) = (Some(peer.id), 0);
+        }
+        self.update_viewer();
         let handler: viewer::ViewerHandler = Arc::new(move |event| app.viewer_event(event));
         if let Some(size) = viewer::open(&format!("{}'s Screen", peer.name()), handler) {
             self.request_view(size, true);
@@ -627,26 +648,76 @@ impl App {
         self.refresh();
     }
 
+    /// Tells the viewer the settings that concern it.
+    fn update_viewer(&self) {
+        let (settings, view_only) = {
+            let config = self.config.lock().unwrap();
+            (config.viewer, config.view_only)
+        };
+        viewer::set_options(viewer::Options { hover: settings.hover && !view_only, keep_shape: self.fits_host() });
+    }
+
+    /// Whether the peer changes its resolution to the viewer's: only its main display's.
+    fn fits_host(&self) -> bool {
+        let main = self.state.lock().unwrap().viewer_display == 0;
+        main && self.config.lock().unwrap().viewer.fit_host
+    }
+
+    /// The viewer's settings changed: the stream follows.
+    pub(crate) fn viewer_settings_changed(&self) {
+        self.update_viewer();
+        if self.viewing().is_some()
+            && let Some(size) = viewer::size()
+        {
+            self.request_view(size, true);
+        }
+        self.sound.lock().unwrap().take(); // starts again with what comes, if anything does
+        self.refresh();
+    }
+
+    /// Shows another of the peer's displays (0: the main one).
+    pub(crate) fn view_display(&self, display: u32) {
+        let before = std::mem::replace(&mut self.state.lock().unwrap().viewer_display, display);
+        if before != display {
+            viewer::new_shape();
+            viewer::reset_cursor();
+            self.viewer_settings_changed();
+        }
+    }
+
     /// Asks the peer for a picture of `size` (the window's), unless it barely changed.
     fn request_view(&self, size: (u32, u32), force: bool) {
         let previous = self.state.lock().unwrap().viewer_size;
-        let close = |a: u32, b: u32| (a as f64 / b.max(1) as f64 - 1.0).abs() < 0.1;
+        let fits = self.fits_host();
+        let settings = self.config.lock().unwrap().viewer;
+        // Without matching it, as large as the peer has it.
+        let size = if settings.match_window || fits { size } else { (3840, 2400) };
+        let slack = if fits { 0.02 } else { 0.1 };
+        let close = |a: u32, b: u32| (a as f64 / b.max(1) as f64 - 1.0).abs() < slack;
         if !force && previous.is_some_and(|(w, h)| close(size.0, w) && close(size.1, h)) {
             return;
         }
         self.state.lock().unwrap().viewer_size = Some(size);
         let Some(peer) = self.viewing() else { return };
+        let (fps, bitrate_kbps, prefer) = settings.quality.params();
+        let mut codecs = 0; // H.264 it always is
+        if viewer::EXTRAS {
+            codecs |= kvm_core::video::DRAWS_CURSOR;
+        }
+        if settings.hevc && viewer::decodes_hevc() {
+            codecs |= kvm_core::video::CODEC_HEVC;
+        }
         let params = kvm_core::VideoParams {
             max_width: size.0.min(3840) as u16,
             max_height: size.1.min(2400) as u16,
-            fps: 60,
-            bitrate_kbps: 40_000,
-            prefer: 0,
-            display: 0,
-            fit_host: 0,
-            codecs: 0, // H.264 only
-            audio: false,
-            text_size: 0,
+            fps,
+            bitrate_kbps,
+            prefer,
+            display: self.state.lock().unwrap().viewer_display,
+            fit_host: fits as u8,
+            codecs,
+            audio: settings.sound && viewer::EXTRAS,
+            text_size: settings.text_size,
         };
         let _rt = self.rt.enter();
         peer.link.request_video(params);
@@ -660,16 +731,37 @@ impl App {
                     let mut s = self.state.lock().unwrap();
                     s.viewing = None;
                     s.viewer_size = None;
+                    s.viewer_display = 0;
                 }
+                self.sound.lock().unwrap().take();
                 if let Some(peer) = peer {
                     let _rt = self.rt.enter();
                     peer.link.stop_video();
                 }
                 self.refresh();
             }
-            ViewerEvent::Resized { width, height } => self.request_view((width, height), false),
-            ViewerEvent::Clicked { x, y } => {
-                // Clicking the picture takes control, with the peer's pointer where it was clicked.
+            ViewerEvent::Resized { .. } => {
+                // Once it settles: with a fitted host, each size lays out its desktop anew.
+                let change = self.viewer_changes.fetch_add(1, Ordering::AcqRel) + 1;
+                let Some(app) = self.me.upgrade() else { return };
+                self.rt.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    if app.viewer_changes.load(Ordering::Acquire) == change
+                        && let Some(size) = viewer::size()
+                    {
+                        app.request_view(size, false);
+                    }
+                });
+            }
+            ViewerEvent::Dropped(files) => {
+                let Some(peer) = self.viewing() else { return };
+                let _rt = self.rt.enter();
+                if let Some(transfer) = peer.link.send_files(files.clone(), false) {
+                    info!("sending {} dropped item(s), transfer {transfer}", files.len());
+                }
+            }
+            ViewerEvent::Clicked { x, y } | ViewerEvent::Hovered { x, y } => {
+                // Either takes control, with the peer's pointer where this one was.
                 if self.config.lock().unwrap().view_only {
                     return;
                 }
@@ -679,7 +771,13 @@ impl App {
                 }
                 if self.mode() == Mode::Controlling(peer.id) {
                     let _rt = self.rt.enter();
-                    peer.link.pointer_abs(x, y, 0);
+                    let display = self.state.lock().unwrap().viewer_display;
+                    peer.set(|p| p.entry = Entry::Viewer);
+                    peer.link.pointer_abs(x, y, display);
+                    if viewer::EXTRAS {
+                        peer.link.confine(display, ALL_EDGES);
+                    }
+                    viewer::pointer_jumped(x, y);
                 }
             }
         }
@@ -797,11 +895,15 @@ impl App {
     }
 
     /// The peer's pointer was pushed past the side of its desktop asked about.
-    fn left_past_edge(&self, peer: &Arc<Peer>, display: u32, along: u16) {
-        if self.mode() != Mode::Controlling(peer.id) || peer.state().entry != Entry::Edge {
+    fn left_past_edge(&self, peer: &Arc<Peer>, edge: u8, display: u32, along: u16) {
+        if self.mode() != Mode::Controlling(peer.id) {
             return;
         }
-        let back = self.arrangement(peer).and_then(|a| a.return_point(display, along));
+        let back = match peer.state().entry {
+            Entry::Hotkey => return,
+            Entry::Edge => self.arrangement(peer).and_then(|a| a.return_point(display, along)),
+            Entry::Viewer => viewer::outside(edge, along),
+        };
         self.return_from(peer.id, true);
         if let Some((x, y)) = back {
             capture::place_pointer(x, y);
@@ -822,6 +924,10 @@ impl App {
             peer.set(|p| p.entry = Entry::Edge);
             peer.link.confine(WHOLE_DESKTOP, arrangement.side.opposite().mask());
         }
+        if entry == Entry::Viewer && viewer::EXTRAS && self.mode() == Mode::Controlling(peer.id) && self.is_viewing(peer) {
+            peer.set(|p| p.entry = Entry::Viewer);
+            peer.link.confine(self.state.lock().unwrap().viewer_display, ALL_EDGES);
+        }
     }
 
     pub(crate) fn return_to_local(&self, notify_peer: bool) {
@@ -838,6 +944,7 @@ impl App {
             }
             s.mode = Mode::Local;
         }
+        viewer::disarm_hover();
         capture::set_remote(false);
         if notify_peer && let Some(peer) = self.peer(id) {
             peer.link.leave();
@@ -956,16 +1063,44 @@ impl App {
             Event::DisplayList(list) => match serde_json::from_slice(&list) {
                 Ok(displays) => {
                     peer.set(|p| p.displays = displays);
+                    if self.is_viewing(peer) {
+                        // One that is gone: the peer shows its main one instead.
+                        let mut s = self.state.lock().unwrap();
+                        if peer.state().displays.iter().all(|d| d.id != s.viewer_display) {
+                            s.viewer_display = 0;
+                        }
+                    }
                     self.refresh();
                 }
                 Err(err) => warn!("{}'s displays: {err}", peer.name()),
             },
-            Event::EdgeExit { along, display, .. } => self.left_past_edge(peer, display, along),
+            Event::EdgeExit { edge, along, display } => self.left_past_edge(peer, edge, display, along),
+            Event::Audio(payload) if self.is_viewing(peer) => {
+                self.sound.lock().unwrap().get_or_insert_with(SoundPlayer::default).handle(&payload);
+            }
+            Event::Cursor { x, y, visible, shape, pending_dx, pending_dy } if self.is_viewing(peer) => {
+                let controlling = self.mode() == Mode::Controlling(peer.id);
+                viewer::cursor(x, y, visible, shape, (pending_dx, pending_dy), controlling);
+            }
+            Event::CursorImage(image) if self.is_viewing(peer) => viewer::cursor_look(CursorLook {
+                shape: image.shape,
+                hot_x: image.hot_x,
+                hot_y: image.hot_y,
+                width: image.width,
+                height: image.height,
+                display_width: image.display_width,
+                display_height: image.display_height,
+                png: image.png,
+            }),
             Event::Disconnected { reason } => {
                 info!("disconnected from {}: {reason}", peer.name());
                 self.return_from(peer.id, false);
                 self.release_control(peer.id);
                 self.stop_screen(Viewer::Peer(peer.id));
+                if self.is_viewing(peer) {
+                    viewer::reset_cursor(); // it may come back without sending it
+                    self.sound.lock().unwrap().take();
+                }
                 peer.set(|p| {
                     (p.connected, p.stalled, p.latency_ms, p.resume) = (false, false, None, None);
                     p.displays.clear();
@@ -1036,7 +1171,7 @@ impl App {
             Event::Text(text) if controlled() => self.injector.text(&text),
             Event::PointerAbs { x, y, display } if controlled() => self.injector.warp(x, y, display),
             Event::Microphone(payload) if controlled() => self.feed_microphone(&payload),
-            Event::VideoFrame { payload, .. } if self.state.lock().unwrap().viewing == Some(peer.id) => viewer::frame(payload),
+            Event::VideoFrame { payload, .. } if self.is_viewing(peer) => viewer::frame(payload),
             Event::Clipboard(payload) => {
                 if self.config.lock().unwrap().share_clipboard {
                     if let Some(notice) = clipboard::decode_files_too_large(&payload) {
@@ -1382,6 +1517,7 @@ impl App {
 
     /// Everything that shows the state follows it: the microphone, the panel, the menu.
     pub fn refresh(&self) {
+        self.update_viewer();
         self.update_microphone();
         self.update_indicator();
         self.update_menu();
@@ -1406,7 +1542,12 @@ impl Delegate for App {
         let Some(peer) = self.peer(id) else { return };
         let link = &peer.link;
         match input {
-            Input::Motion { dx, dy } => link.send_motion(dx, dy, 0, 0),
+            Input::Motion { dx, dy } => {
+                link.send_motion(dx, dy, 0, 0);
+                if self.is_viewing(&peer) {
+                    viewer::pointer_moved(dx, dy);
+                }
+            }
             Input::Scroll { dx, dy } => link.send_motion(0, 0, dx, dy),
             Input::Wheel { dx, dy } => link.send_wheel(dx, dy),
             Input::Key { hid, down } => link.send_key(self.swapped(hid), down),

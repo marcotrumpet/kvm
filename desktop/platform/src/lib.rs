@@ -107,7 +107,10 @@ pub struct Copied {
 pub mod cursor;
 pub mod edges;
 pub mod pointer;
+#[cfg(any(target_os = "linux", test))]
+mod remote_cursor;
 pub mod video;
+mod viewer_event;
 
 #[cfg(any(target_os = "linux", test))]
 mod avcodec;

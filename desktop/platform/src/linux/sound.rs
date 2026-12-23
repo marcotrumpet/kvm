@@ -1,13 +1,15 @@
-//! What this computer plays, for a viewer that wants its sound: recorded from the default
+//! Sound with the screen. What this computer plays, for a viewer that wants it: recorded from the default
 //! output's monitor (PulseAudio or PipeWire), following it when another output is chosen.
+//! And what the peer plays, while its screen is viewed here.
 
 use std::ffi::CString;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use super::mic::Capture;
-use crate::mic_encoder::SoundEncoder;
+use super::mic::{Capture, Playback};
+use crate::avcodec::AudioDecoder;
+use crate::mic_encoder::{KIND_OPUS, SoundEncoder};
 
 pub fn supported() -> bool {
     super::mic::available()
@@ -63,6 +65,67 @@ fn run(on_payload: Arc<dyn Fn(Vec<u8>) + Send + Sync>, stop: &AtomicBool) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// Payload kinds besides Opus (docs/protocol.md, Audio).
+const KIND_COOKIE: u8 = 0;
+const KIND_AAC: u8 = 1;
+
+/// Plays the viewed peer's sound, from its payloads. From one thread at a time.
+#[derive(Default)]
+pub struct SoundPlayer {
+    cookie: Vec<u8>,
+    aac: Option<AudioDecoder>,
+    opus: Option<opus::Decoder>,
+    playback: Option<Playback>,
+    /// There is nothing to play it on.
+    failed: bool,
+}
+
+impl SoundPlayer {
+    pub fn handle(&mut self, payload: &[u8]) {
+        let Some((&kind, body)) = payload.split_first() else { return };
+        if self.failed || body.is_empty() {
+            return;
+        }
+        let mut samples = Vec::with_capacity(1024);
+        match kind {
+            KIND_COOKIE => {
+                if body != self.cookie {
+                    self.cookie = body.to_vec();
+                    self.aac = AudioDecoder::new(body);
+                    if self.aac.is_none() {
+                        tracing::warn!("can't decode the other computer's sound (is FFmpeg's libavcodec installed?)");
+                    }
+                }
+                return;
+            }
+            KIND_AAC => {
+                let Some(decoder) = self.aac.as_mut() else { return };
+                decoder.decode_stereo(body, &mut samples);
+            }
+            KIND_OPUS => {
+                if self.opus.is_none() {
+                    self.opus = opus::Decoder::new(48_000, opus::Channels::Stereo).ok();
+                }
+                let Some(decoder) = self.opus.as_mut() else { return };
+                samples.resize(5760 * 2, 0.0); // the longest an Opus packet can be
+                let decoded = decoder.decode_float(body, &mut samples, false).unwrap_or(0);
+                samples.truncate(decoded * 2);
+            }
+            _ => return,
+        }
+        if samples.is_empty() {
+            return;
+        }
+        if self.playback.is_none() {
+            self.playback = Playback::start_on(None, 2, c"Sound of the other computer");
+            self.failed = self.playback.is_none();
+        }
+        if let Some(playback) = &self.playback {
+            playback.play(samples);
         }
     }
 }

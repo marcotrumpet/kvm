@@ -26,6 +26,7 @@ pub struct Config {
     pub lock_together: bool,
     /// The viewer only shows the peer's screen: clicking it doesn't take control.
     pub view_only: bool,
+    pub viewer: ViewerConfig,
     /// This computer's microphone goes to the Mac while controlling it ("KVM Microphone"
     /// there, for calls).
     pub send_microphone: bool,
@@ -34,6 +35,67 @@ pub struct Config {
     /// New versions are installed without asking, when nobody is using this computer (Linux).
     pub auto_update: bool,
     hotkey: HotkeyConfig,
+}
+
+/// How another computer's screen is shown here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewerConfig {
+    pub quality: Quality,
+    /// Ask for the picture at the window's size, not always at the full one.
+    pub match_window: bool,
+    /// Change that computer's resolution to the window's, meanwhile.
+    pub fit_host: bool,
+    /// How big things are on its desktop, meanwhile (the core's `TEXT_SIZE_*`).
+    pub text_size: u8,
+    pub sound: bool,
+    /// Take control when the pointer comes into the picture, without a click.
+    pub hover: bool,
+    /// Sharper at the same rate, and more work for this computer.
+    pub hevc: bool,
+}
+
+impl Default for ViewerConfig {
+    fn default() -> Self {
+        ViewerConfig {
+            quality: Quality::Auto,
+            match_window: true,
+            fit_host: false,
+            text_size: 0,
+            sound: true,
+            hover: false,
+            hevc: false,
+        }
+    }
+}
+
+/// What to keep when the network is slow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Quality {
+    Auto,
+    Sharp,
+    Smooth,
+    Saver,
+}
+
+impl Quality {
+    pub const ALL: [(Quality, &str); 4] = [
+        (Quality::Auto, "Auto"),
+        (Quality::Sharp, "Sharp Text"),
+        (Quality::Smooth, "Smooth Motion"),
+        (Quality::Saver, "Data Saver"),
+    ];
+
+    /// Frames per second, kbit/s, and the core's `VideoParams::prefer`.
+    pub fn params(self) -> (u8, u32, u8) {
+        match self {
+            Quality::Auto => (60, 40_000, 0),
+            Quality::Sharp => (30, 40_000, 1),
+            Quality::Smooth => (60, 40_000, 2),
+            Quality::Saver => (30, 10_000, 0),
+        }
+    }
 }
 
 /// A paired computer.
@@ -61,6 +123,7 @@ impl Default for Config {
             swap_ctrl_cmd: true,
             lock_together: true,
             view_only: false,
+            viewer: ViewerConfig::default(),
             send_microphone: false,
             show_indicator: true,
             auto_update: true,

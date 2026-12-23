@@ -23,6 +23,23 @@ pub struct CursorLook {
 /// Returns false if it couldn't be sent (try again).
 pub type CursorSink = Box<dyn FnMut(CursorChange) -> bool + Send>;
 
+/// A PNG as straight RGBA pixels, with its width and height.
+#[cfg(target_os = "linux")]
+pub fn decode_png(png: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
+    decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
+    let mut reader = decoder.read_info().ok()?;
+    let mut data = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut data).ok()?;
+    data.truncate(info.buffer_size());
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => data,
+        png::ColorType::GrayscaleAlpha => data.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+        _ => return None,
+    };
+    Some((rgba, info.width as usize, info.height as usize))
+}
+
 /// RGBA pixels as a PNG.
 #[cfg(target_os = "linux")]
 pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {

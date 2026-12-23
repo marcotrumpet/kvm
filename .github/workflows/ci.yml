@@ -35,4 +35,5 @@ jobs:
       - run: desktop/linux/test/run.sh cargo test -p kvm-platform --test x11
       - run: desktop/linux/test/run.sh desktop/linux/test/e2e.sh
       - run: desktop/linux/test/run.sh desktop/linux/test/control.sh
+      - run: desktop/linux/test/run.sh desktop/linux/test/viewer.sh
       - run: desktop/linux/test/run.sh desktop/linux/test/update.sh

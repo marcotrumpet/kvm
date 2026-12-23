@@ -15,6 +15,7 @@ use libloading::Library;
 use crate::video::i420_to_bgra;
 
 const AV_CODEC_ID_H264: c_int = 27;
+const AV_CODEC_ID_HEVC: c_int = 173;
 const AV_CODEC_ID_AAC: c_int = 86018;
 const AVMEDIA_TYPE_AUDIO: c_int = 1;
 const AV_PIX_FMT_YUV420P: c_int = 0;
@@ -144,6 +145,11 @@ pub fn available() -> bool {
     has_decoder(AV_CODEC_ID_H264)
 }
 
+/// Whether FFmpeg's HEVC decoder is installed.
+pub fn hevc_available() -> bool {
+    has_decoder(AV_CODEC_ID_HEVC)
+}
+
 /// Whether FFmpeg's AAC decoder is installed.
 pub fn aac_available() -> bool {
     has_decoder(AV_CODEC_ID_AAC)
@@ -240,17 +246,23 @@ impl Drop for Codec {
     }
 }
 
-/// One H.264 stream: Annex B access units in, BGRA pictures out.
+/// One H.264 or HEVC stream: Annex B access units in, BGRA pictures out.
 pub struct Decoder {
     codec: Codec,
 }
 
 impl Decoder {
+    #[cfg(test)]
     pub fn new() -> Option<Decoder> {
+        Self::for_codec(false)
+    }
+
+    pub fn for_codec(hevc: bool) -> Option<Decoder> {
+        let id = if hevc { AV_CODEC_ID_HEVC } else { AV_CODEC_ID_H264 };
         // Each picture as soon as its frame arrives: no frame threads (each adds a frame of
         // delay) and no waiting for reordering (the encoders don't reorder).
         let options = [(c"threads", c"1"), (c"flags", c"+low_delay")];
-        Some(Decoder { codec: Codec::open(AV_CODEC_ID_H264, None, &options)? })
+        Some(Decoder { codec: Codec::open(id, None, &options)? })
     }
 
     /// Decodes one access unit into `bgra`; returns the picture's size, or None while
@@ -274,8 +286,7 @@ impl Decoder {
     }
 }
 
-/// The Mac's AAC-ELD sound (docs/protocol.md, Audio): packets in, the first channel out as
-/// 48 kHz float samples (the microphone is mono, sent on both).
+/// The Mac's AAC-ELD sound (docs/protocol.md, Audio): packets in, 48 kHz float samples out.
 pub struct AudioDecoder {
     codec: Codec,
 }
@@ -291,7 +302,21 @@ impl AudioDecoder {
         Some(AudioDecoder { codec: Codec::open(AV_CODEC_ID_AAC, Some(config), &options)? })
     }
 
-    /// Decodes one packet, adding its samples to `out`.
+    /// Decodes one packet, adding both channels' samples to `out`, interleaved.
+    #[cfg_attr(not(all(target_os = "linux", feature = "opus")), allow(dead_code))]
+    pub fn decode_stereo(&mut self, packet: &[u8], out: &mut Vec<f32>) {
+        self.codec.decode(packet, |f| {
+            if f.format == AV_SAMPLE_FMT_FLTP && f.nb_samples > 0 && !f.data[0].is_null() {
+                let plane = |p: *mut u8| unsafe { std::slice::from_raw_parts(p.cast::<f32>(), f.nb_samples as usize) };
+                let left = plane(f.data[0]);
+                let right = if f.data[1].is_null() { left } else { plane(f.data[1]) };
+                out.extend(left.iter().zip(right).flat_map(|(l, r)| [*l, *r]));
+            }
+        });
+    }
+
+    /// Decodes one packet, adding the first channel's samples to `out` (the microphone is
+    /// mono, sent on both).
     pub fn decode(&mut self, packet: &[u8], out: &mut Vec<f32>) {
         self.codec.decode(packet, |f| {
             if f.format == AV_SAMPLE_FMT_FLTP && f.nb_samples > 0 && !f.data[0].is_null() {
@@ -392,6 +417,20 @@ mod tests {
         made
     }
 
+    /// A picture encoded by the ffmpeg command, where there is one with x265.
+    #[test]
+    fn decodes_hevc() {
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "color=white:s=320x240:d=1", "-frames:v", "1"])
+            .args(["-pix_fmt", "yuv420p", "-c:v", "libx265", "-x265-params", "log-level=none:bframes=0", "-f", "hevc", "-"])
+            .output();
+        let Some(stream) = ffmpeg(made.ok().filter(|o| o.status.success()).map(|o| o.stdout)) else { return };
+        assert!(hevc_available());
+        let mut out = Vec::new();
+        assert_eq!(Decoder::for_codec(true).unwrap().decode(&stream, &mut out), Some((320, 240)));
+        assert!(out[..3].iter().all(|&c| c > 250), "{:?}", &out[..4]);
+    }
+
     /// The length-prefixed payloads of a recorded stream.
     fn payloads(data: &[u8]) -> Vec<&[u8]> {
         let (mut rest, mut out) = (data, Vec::new());
@@ -454,6 +493,12 @@ mod tests {
             decoder.decode(&payload[1..], &mut samples);
             assert_eq!(samples.len() - before, 512);
         }
+        // As sound: both channels, the same here.
+        let mut decoder = AudioDecoder::new(&payloads[0][1..]).unwrap();
+        let mut stereo = Vec::new();
+        payloads[1..].iter().for_each(|p| decoder.decode_stereo(&p[1..], &mut stereo));
+        assert_eq!(stereo.len(), samples.len() * 2);
+        assert!(stereo.chunks_exact(2).zip(&samples).all(|(s, m)| (s[0] - m).abs() < 1e-6 && (s[1] - m).abs() < 0.01));
         // Past the warm-up, the best match with the tone (at some delay) is the tone itself.
         let tone = |k: usize| (k as f32 / 48_000.0 * 440.0 * std::f32::consts::TAU).sin() * 0.5;
         let (skip, n) = (4800, 24_000);

@@ -4,6 +4,7 @@
 
 pub mod clipboard;
 pub mod cursor;
+mod drop;
 pub mod indicator;
 mod inject;
 mod keymap;

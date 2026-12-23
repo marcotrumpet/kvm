@@ -1,7 +1,7 @@
 //! Stand-ins where there is no implementation yet (macOS has its own app), so the app
 //! still builds and its logic can be checked anywhere.
 
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
 #[derive(Default)]
 pub struct Injector;
@@ -71,6 +71,14 @@ pub mod sound {
             None
         }
     }
+
+    /// Nor playing the peer's.
+    #[derive(Default)]
+    pub struct SoundPlayer;
+
+    impl SoundPlayer {
+        pub fn handle(&mut self, _payload: &[u8]) {}
+    }
 }
 
 pub fn system_proxy() -> Option<String> {
@@ -136,16 +144,8 @@ pub mod mic_feed {
 
 /// Viewing the peer's screen isn't available here yet.
 pub mod viewer {
-    use std::sync::Arc;
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum ViewerEvent {
-        Closed,
-        Clicked { x: u16, y: u16 },
-        Resized { width: u32, height: u32 },
-    }
-
-    pub type ViewerHandler = Arc<dyn Fn(ViewerEvent) + Send + Sync>;
+    pub use super::viewer_extras::*;
+    pub use crate::viewer_event::{Options, ViewerEvent, ViewerHandler};
 
     pub fn supported() -> bool {
         false
@@ -161,6 +161,30 @@ pub mod viewer {
     }
     pub fn frame(_payload: Vec<u8>) {}
     pub fn close() {}
+}
+
+/// What only the Linux viewer does so far: drawing the peer's pointer and playing its sound,
+/// full screen, control on hover, dropping files.
+pub mod viewer_extras {
+    use crate::cursor::CursorLook;
+
+    pub const EXTRAS: bool = false;
+    pub fn decodes_hevc() -> bool {
+        false
+    }
+    pub fn set_options(_options: crate::viewer_event::Options) {}
+    pub fn new_shape() {}
+    #[allow(clippy::too_many_arguments)]
+    pub fn cursor(_x: u16, _y: u16, _visible: bool, _shape: u32, _pending: (i64, i64), _controlling: bool) {}
+    pub fn cursor_look(_look: CursorLook) {}
+    pub fn pointer_moved(_dx: i64, _dy: i64) {}
+    pub fn pointer_jumped(_x: u16, _y: u16) {}
+    pub fn reset_cursor() {}
+    pub fn disarm_hover() {}
+    pub fn toggle_full_screen() {}
+    pub fn outside(_edge: u8, _along: u16) -> Option<(i32, i32)> {
+        None
+    }
 }
 
 pub mod capture {

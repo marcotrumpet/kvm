@@ -227,33 +227,38 @@ impl Drop for VirtualMicrophone {
     }
 }
 
-/// Plays 48 kHz mono samples into the feed, on a thread of its own, while alive.
+/// Plays 48 kHz samples, on a thread of its own, while alive.
 pub struct Playback {
     samples: Option<std::sync::mpsc::Sender<Vec<f32>>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Playback {
+    /// Mono, into the feed.
     pub fn start() -> Option<Playback> {
+        Self::start_on(Some(&std::ffi::CString::new(FEED_SINK).ok()?), 1, c"Microphone from the other computer")
+    }
+
+    /// On an output by name (None: the default one), with its channels interleaved.
+    pub fn start_on(device: Option<&CStr>, channels: u8, what: &CStr) -> Option<Playback> {
         let api = api()?;
-        let spec = SampleSpec { format: PA_SAMPLE_FLOAT32LE, rate: RATE, channels: 1 };
+        let spec = SampleSpec { format: PA_SAMPLE_FLOAT32LE, rate: RATE, channels };
         // About 40 ms buffered: enough for the network's jitter.
         let attr = BufferAttr {
             maxlength: u32::MAX,
-            tlength: (RATE as usize / 25 * 4) as u32,
+            tlength: RATE / 25 * 4 * channels as u32,
             prebuf: u32::MAX,
             minreq: u32::MAX,
             fragsize: u32::MAX,
         };
-        let device = std::ffi::CString::new(FEED_SINK).ok()?;
         let mut error = 0;
         let simple = unsafe {
             (api.new)(
                 std::ptr::null(),
                 c"KVM".as_ptr(),
                 PA_STREAM_PLAYBACK,
-                device.as_ptr(),
-                c"Microphone from the other computer".as_ptr(),
+                device.map_or(std::ptr::null(), CStr::as_ptr),
+                what.as_ptr(),
                 &spec,
                 std::ptr::null(),
                 &attr,
@@ -261,13 +266,13 @@ impl Playback {
             )
         };
         if simple.is_null() {
-            tracing::warn!("can't play into the KVM Microphone (PulseAudio error {error})");
+            tracing::warn!("can't play (PulseAudio error {error}): {what:?}");
             return None;
         }
         let simple = Simple(simple);
         let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
         let thread = std::thread::Builder::new()
-            .name("microphone feed".into())
+            .name("playback".into())
             .spawn(move || {
                 let simple = simple;
                 while let Ok(samples) = rx.recv() {
@@ -276,7 +281,7 @@ impl Playback {
                         continue; // running late: skip
                     }
                     if unsafe { (api.write)(simple.0, samples.as_ptr().cast(), samples.len() * 4, &mut error) } < 0 {
-                        tracing::warn!("playing the microphone: PulseAudio error {error}");
+                        tracing::warn!("playing: PulseAudio error {error}");
                         break;
                     }
                 }

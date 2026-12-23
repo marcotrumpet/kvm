@@ -9,7 +9,7 @@ use kvm_platform::{Copied, Hotkey, MenuEntry, capture, dialog, microphone, ui, u
 use tracing::info;
 
 use crate::app::{App, ClipboardIn, Mode, Peer, PeerState, TAKE_BACK, TAKE_BACK_REMOTE, Viewer, open};
-use crate::config::{Config, shortcuts};
+use crate::config::{Config, Quality, shortcuts};
 
 /// An entry that may not be possible now.
 fn item(id: String, label: String, enabled: bool) -> MenuEntry {
@@ -132,7 +132,9 @@ impl App {
         menu.push(MenuEntry::check("clipboard", "Share Clipboard", config.share_clipboard));
         menu.push(MenuEntry::check("swap", "Mac's Command Key Is Ctrl", config.swap_ctrl_cmd));
         menu.push(MenuEntry::check("lock", "Lock All Screens Together", config.lock_together));
-        if viewer::supported() {
+        if viewer::supported() && viewer::EXTRAS {
+            menu.push(MenuEntry::Submenu { label: "Screen Viewer".into(), children: self.viewer_menu(&config) });
+        } else if viewer::supported() {
             menu.push(MenuEntry::check("view-only", "View Only (Clicking Doesn't Take Control)", config.view_only));
         }
         if cfg!(target_os = "linux") {
@@ -154,6 +156,53 @@ impl App {
         ui::set_tooltip(&self.status());
     }
 
+    /// How other computers' screens are shown here.
+    fn viewer_menu(&self, config: &Config) -> Vec<MenuEntry> {
+        let v = config.viewer;
+        let quality = Quality::ALL.iter().enumerate();
+        let quality = quality.map(|(n, (q, label))| MenuEntry::check(&format!("viewer:quality:{n}"), *label, v.quality == *q));
+        let text = [(1, "More Space"), (0, "Default"), (2, "Larger"), (3, "Largest")];
+        let text = text.map(|(n, label)| MenuEntry::check(&format!("viewer:text:{n}"), label, v.text_size == n));
+        let mut menu = vec![
+            item("viewer:full-screen".into(), "Full Screen\tF11".into(), viewer::is_open()),
+            MenuEntry::Separator,
+            MenuEntry::Submenu { label: "Quality".into(), children: quality.collect() },
+            MenuEntry::check("viewer:match", "Match the Window's Size", v.match_window),
+            MenuEntry::check("viewer:fit", "Resize the Other Desktop to Fit", v.fit_host),
+            MenuEntry::Submenu { label: "Text Size There".into(), children: text.into() },
+        ];
+        if viewer::decodes_hevc() {
+            menu.push(MenuEntry::check("viewer:hevc", "HEVC (Sharper, More Work for This Computer)", v.hevc));
+        }
+        menu.push(MenuEntry::check("viewer:sound", "Play Its Sound", v.sound));
+        menu.push(MenuEntry::Separator);
+        menu.push(MenuEntry::check("viewer:hover", "Take Control When the Pointer Comes In", v.hover));
+        menu.push(MenuEntry::check("view-only", "View Only (Clicking Doesn't Take Control)", config.view_only));
+        menu
+    }
+
+    fn viewer_chosen(&self, what: &str, choice: &str) {
+        if what == "full-screen" {
+            return viewer::toggle_full_screen();
+        }
+        {
+            let mut config = self.config.lock().unwrap();
+            let v = &mut config.viewer;
+            match (what, choice.parse::<usize>()) {
+                ("quality", Ok(n)) if n < Quality::ALL.len() => v.quality = Quality::ALL[n].0,
+                ("text", Ok(n)) => v.text_size = n.min(3) as u8,
+                ("match", _) => v.match_window = !v.match_window,
+                ("fit", _) => v.fit_host = !v.fit_host,
+                ("hevc", _) => v.hevc = !v.hevc,
+                ("sound", _) => v.sound = !v.sound,
+                ("hover", _) => v.hover = !v.hover,
+                _ => return,
+            }
+            config.save(&self.config_dir);
+        }
+        self.viewer_settings_changed();
+    }
+
     /// What can be done with a paired computer, and its settings.
     fn peer_menu(&self, peer: &Peer, config: &Config) -> Vec<MenuEntry> {
         let id = peer.id;
@@ -163,6 +212,16 @@ impl App {
             let shown = self.viewing().is_some_and(|p| p.id == id);
             let label = if shown { "Close Its Screen" } else { "View Its Screen" };
             menu.push(item(format!("view:{id}"), label.into(), connected || shown));
+            let displays = peer.state().displays;
+            if shown && viewer::EXTRAS && displays.len() > 1 {
+                let current = self.state.lock().unwrap().viewer_display;
+                let children = displays.iter().map(|d| {
+                    let wire = if d.main { 0 } else { d.id };
+                    let label = if d.main { format!("{} (Main)", d.name) } else { d.name.clone() };
+                    MenuEntry::check(&format!("display:{id}:{wire}"), label, wire == current)
+                });
+                menu.push(MenuEntry::Submenu { label: "Display".into(), children: children.collect() });
+            }
         }
         menu.push(item(format!("send-files:{id}"), "Send Files…".into(), connected));
         menu.push(MenuEntry::Separator);
@@ -290,6 +349,9 @@ impl App {
                     return self.refresh();
                 }
                 let (id, choice) = id.split_once(':').unwrap_or((id, ""));
+                if what == "viewer" {
+                    return self.viewer_chosen(id, choice);
+                }
                 if let Some(peer) = self.peer_named(id) {
                     self.chosen_for(&peer, what, choice);
                 }
@@ -326,6 +388,11 @@ impl App {
                 drop(config);
                 self.update_hotkeys();
                 self.refresh();
+            }
+            "display" => {
+                if let Ok(display) = choice.parse() {
+                    self.view_display(display);
+                }
             }
             "edge" => {
                 let mut config = self.config.lock().unwrap();

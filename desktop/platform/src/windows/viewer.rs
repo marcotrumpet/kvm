@@ -4,7 +4,7 @@
 
 use std::mem::ManuallyDrop;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -30,17 +30,8 @@ use windows::core::{HSTRING, Interface, w};
 
 use crate::video::{nv12_to_bgra, unpack};
 
-/// What happens in the viewer window (on the UI thread).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ViewerEvent {
-    Closed,
-    /// The picture was clicked here, as fractions 0..=65535.
-    Clicked { x: u16, y: u16 },
-    /// The window's picture area changed size, in pixels.
-    Resized { width: u32, height: u32 },
-}
-
-pub type ViewerHandler = Arc<dyn Fn(ViewerEvent) + Send + Sync>;
+pub use crate::unsupported::viewer_extras::*;
+pub use crate::viewer_event::{Options, ViewerEvent, ViewerHandler};
 
 struct Open {
     hwnd: isize,
