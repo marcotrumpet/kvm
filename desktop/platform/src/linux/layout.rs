@@ -264,7 +264,6 @@ fn fit(conn: &RustConnection, screen: usize, saved: &mut Saved, w: u32, h: u32) 
             c.y = (c.y as i32 + dy) as i16;
         }
     }
-    let scale = |to: u32, from: u32| (to as f64 / from as f64 * ONE as f64).round() as i32;
     let c = &mut new[main];
     c.transform = [scale(w, mode_w), 0, 0, 0, scale(h, mode_h), 0, 0, 0, ONE];
     c.filter = "bilinear".into();
@@ -287,10 +286,45 @@ fn fit(conn: &RustConnection, screen: usize, saved: &mut Saved, w: u32, h: u32) 
         new[main] = Crtc { mode, ..saved.crtcs[main].clone() };
         ensure!(new[main].rotation == u16::from(Rotation::ROTATE0), "the monitor is turned");
     }
-    for c in &new {
+    set_all(conn, screen, saved, &new, bounds.0, bounds.1)
+}
+
+/// Sets the monitors, then the desktop to `width` x `height` around them. The desktop now
+/// has room for both arrangements.
+fn set_all(conn: &RustConnection, screen: usize, saved: &Saved, new: &[Crtc], width: u16, height: u16) -> Result<()> {
+    // X doesn't shrink the desktop below the mode of a monitor that is on, even one scaled
+    // down to fit: such a monitor goes off meanwhile (as xrandr does it).
+    let too_big = |c: &Crtc| {
+        mode_size(conn, screen, c)
+            .is_some_and(|(w, h)| c.x as i32 + w as i32 > width as i32 || c.y as i32 + h as i32 > height as i32)
+    };
+    let (off_first, others): (Vec<&Crtc>, Vec<&Crtc>) = new.iter().partition(|c| too_big(c));
+    for c in others {
         set_crtc(conn, c)?;
     }
-    screen_size(conn, screen, saved, bounds.0, bounds.1)
+    for c in &off_first {
+        set_crtc(conn, &off(c.id))?;
+    }
+    screen_size(conn, screen, saved, width, height)?;
+    for c in off_first {
+        // Drivers without transforms refuse even setting none.
+        let _ = set_transform(conn, c);
+        set_crtc(conn, c)?;
+    }
+    Ok(())
+}
+
+/// The factor that shows `to` pixels on a mode's `from`. Rounded down: X rounds the result up
+/// to whole pixels, and one more than asked would be past the desktop's edge.
+fn scale(to: u32, from: u32) -> i32 {
+    (to as i64 * ONE as i64 / from as i64) as i32
+}
+
+fn off(id: u32) -> Crtc {
+    Crtc {
+        id, x: 0, y: 0, mode: 0, rotation: 1, outputs: Vec::new(),
+        transform: [ONE, 0, 0, 0, ONE, 0, 0, 0, ONE], filter: String::new(),
+    }
 }
 
 /// Adds a `w` x `h` mode at 60 Hz to `output` (removed again by [`put_back`]).
@@ -393,11 +427,7 @@ fn put_back(conn: &RustConnection, screen: usize, saved: &Saved) {
             for &id in &resources.crtcs {
                 let info = conn.randr_get_crtc_info(id, resources.config_timestamp)?.reply()?;
                 if info.mode == mode {
-                    let off = Crtc {
-                        id, x: 0, y: 0, mode: 0, rotation: 1, outputs: Vec::new(),
-                        transform: [ONE, 0, 0, 0, ONE, 0, 0, 0, ONE], filter: String::new(),
-                    };
-                    set_crtc(conn, &off)?;
+                    set_crtc(conn, &off(id))?;
                 }
             }
         }
@@ -411,7 +441,13 @@ fn put_back(conn: &RustConnection, screen: usize, saved: &Saved) {
                 tracing::warn!("putting a display back: {err:#}"); // unplugged meanwhile, perhaps
             }
         }
-        screen_size(conn, screen, saved, w, h)
+        // Again only where it takes a smaller desktop.
+        let on: Vec<Crtc> = save(conn, screen)?.crtcs;
+        let kept: Vec<Crtc> = saved.crtcs.iter().filter(|c| on.iter().any(|o| o.id == c.id)).cloned().collect();
+        if (w, h) != (w.max(now.width), h.max(now.height)) {
+            set_all(conn, screen, saved, &kept, w, h)?;
+        }
+        Ok(())
     })();
     drop_mode(conn, &mut saved.clone());
     let _ = conn.ungrab_server();
@@ -478,6 +514,16 @@ impl Saved {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scales_to_exactly_the_size() {
+        for mode in [1024, 1080, 1366, 1920, 2560, 3840] {
+            for want in 500..4000u32 {
+                let shown = (mode as i64 * scale(want, mode) as i64 + ONE as i64 - 1) / ONE as i64;
+                assert_eq!(shown, want as i64, "{want} on {mode}");
+            }
+        }
+    }
 
     #[test]
     fn what_was_saved_reads_back() {

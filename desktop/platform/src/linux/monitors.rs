@@ -22,14 +22,10 @@ pub fn list(conn: &RustConnection, screen: usize) -> Vec<Display> {
         .and_then(|c| c.reply().ok())
         .map(|r| r.monitors)
         .unwrap_or_default();
+    // The setup's size is from when we connected.
+    let desktop = conn.get_geometry(root).ok().and_then(|c| c.reply().ok()).map(|g| (g.width as u32, g.height as u32));
     if listed.is_empty() {
-        // The setup's size is from when we connected.
-        let (width, height) = conn
-            .get_geometry(root)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .map(|g| (g.width as u32, g.height as u32))
-            .unwrap_or((1, 1));
+        let (width, height) = desktop.unwrap_or((1, 1));
         return vec![Display { id: 1, name: "Screen".into(), left: 0, top: 0, width, height, main: true }];
     }
     let extended = EXTENDED.load(Ordering::Acquire);
@@ -50,8 +46,10 @@ pub fn list(conn: &RustConnection, screen: usize) -> Vec<Display> {
                 name,
                 left: m.x as i32,
                 top: m.y as i32,
-                width: m.width as u32,
-                height: m.height as u32,
+                // A scaled monitor can be said to be a pixel larger than the desktop, where
+                // there is nothing to copy.
+                width: within(m.x, m.width, desktop.map(|d| d.0)),
+                height: within(m.y, m.height, desktop.map(|d| d.1)),
                 main: match (has_extended, any_primary) {
                     (true, _) => m.name == extended,
                     (false, true) => m.primary,
@@ -60,4 +58,9 @@ pub fn list(conn: &RustConnection, screen: usize) -> Vec<Display> {
             }
         })
         .collect()
+}
+
+fn within(at: i16, size: u16, desktop: Option<u32>) -> u32 {
+    let room = desktop.map_or(u32::MAX, |d| (d as i64 - at as i64).clamp(1, u32::MAX as i64) as u32);
+    (size as u32).min(room)
 }

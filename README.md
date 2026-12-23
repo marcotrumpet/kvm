@@ -110,17 +110,16 @@ locks the pointer to the app, otherwise the iPad pointer points at the picture).
 
 ## Windows and Linux
 
-> **Hardly tested on real machines.** The Windows app has never been run by a person: it
-> builds, and its tests pass, on GitHub's machines (CI). The Linux app has been tried on
-> one PC (Ubuntu 26.04, Xfce on Xorg, Intel graphics), in version 0.24.5: pairing with a
-> Mac, control, the shared screen and the tray icon worked. What was added since has only
-> run in a test desktop (`desktop/linux/test/run.sh`: Xorg on a dummy graphics card, in
-> Docker), where typing, clicking, edges, the clipboard, sound, the screen and its layout
-> are read back; the iPhone app (in the simulator) paired with it, typed, clicked and
-> fitted its screen. Not covered there, so unknown until tried on a PC: encoding on a
-> graphics card, real monitors' scaling and extra screens, each desktop's own locking and
-> shortcuts, turning the display on, Wake-on-LAN. Reports and logs (tray menu > Show Log)
-> are welcome.
+> **Little tested on real machines.** The Windows app has never been run by a person: it
+> builds, and its tests pass, on GitHub's machines (CI). The Linux app runs on one PC
+> (Ubuntu 26.04, Xfce on Xorg, Intel graphics, no monitor): pairing and control from a
+> Mac, the shared screen, fitting it, text size and an extra screen, and the tray icon
+> work there. The rest is only tested in a test desktop (`desktop/linux/test/run.sh`: Xorg
+> on a dummy graphics card, in Docker), where typing, clicking, edges, the clipboard,
+> sound, updates and the screen are read back, and with the iPhone app in the simulator.
+> Not tried yet: encoding on a graphics card, sound on a real PC, desktops' own locking
+> and shortcuts, turning the display on, Wake-on-LAN. Reports and logs (tray menu > Show
+> Log) are welcome.
 
 A tray app that pairs with a Mac as its other computer: share mouse and keyboard both ways
 (Ctrl+Alt+K switches, like the Mac's shortcut), and the clipboard: text, and files copied in
