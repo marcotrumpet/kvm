@@ -287,52 +287,193 @@ pub fn bgra_to_nv12(src: &[u8], src_w: u32, src_h: u32, stride: usize, width: u3
     let (w, h) = (width as usize, height as usize);
     out.resize(w * h + w * h / 2, 0);
     let (y_plane, uv_plane) = out.split_at_mut(w * h);
-    // Average up to a 2x2 sample of each covered block: enough for screen content, and
-    // quick (the full box average costs too much at 60 fps). As byte offsets per column
-    // and row offsets per row; at the same size, each sample is just the pixel.
-    let taps = |n: usize, src_n: usize| -> Vec<(usize, usize)> {
-        (0..n)
-            .map(|i| {
-                let a = i * src_n / n;
-                let b = ((i + 1) * src_n / n).max(a + 1).min(src_n);
-                (a, if b - a > 1 { a + (b - a) / 2 } else { a })
-            })
-            .collect()
-    };
-    let xs: Vec<(usize, usize)> = taps(w, src_w as usize).into_iter().map(|(a, b)| (a * 4, b * 4)).collect();
-    let ys = taps(h, src_h as usize);
-    let same_size = (src_w as usize, src_h as usize) == (w, h);
-    let mut rgb_row = vec![[0i32; 3]; w];
-    let mut prev_row = vec![[0i32; 3]; w];
-    for (y, &(ya, yb)) in ys.iter().enumerate() {
-        let (top, bottom) = (&src[ya * stride..], &src[yb * stride..]);
-        let luma = &mut y_plane[y * w..(y + 1) * w];
-        if same_size {
-            for ((rgb, l), px) in rgb_row.iter_mut().zip(luma.iter_mut()).zip(top.as_chunks::<4>().0) {
-                let (r, g, b) = (px[2] as i32, px[1] as i32, px[0] as i32);
-                *rgb = [r, g, b];
-                *l = (16 + ((47 * r + 157 * g + 16 * b) >> 8)).clamp(16, 235) as u8;
-            }
-        } else {
-            let px = |row: &[u8], at: usize| u32::from_le_bytes(row[at..at + 4].try_into().unwrap());
-            for ((rgb, l), &(xa, xb)) in rgb_row.iter_mut().zip(luma.iter_mut()).zip(&xs) {
-                let p = [px(top, xa), px(top, xb), px(bottom, xa), px(bottom, xb)];
-                let sum = |shift: u32| p.iter().map(|&v| (v >> shift & 0xFF) as i32).sum::<i32>();
-                let (r, g, b) = (sum(16) / 4, sum(8) / 4, sum(0) / 4);
-                *rgb = [r, g, b];
-                *l = (16 + ((47 * r + 157 * g + 16 * b) >> 8)).clamp(16, 235) as u8;
+    let taps = Taps::new(src_w as usize, src_h as usize, w, h);
+    convert_rows(&taps, src, stride, 0, y_plane, uv_plane);
+}
+
+/// Which source pixels make each target pixel: up to a 2x2 sample of the block it covers,
+/// enough for screen content and quick (the full average costs too much at 60 fps).
+struct Taps {
+    width: usize,
+    same_size: bool,
+    /// Two columns (pixels) per target column, and two rows per target row.
+    xs: Vec<(usize, usize)>,
+    ys: Vec<(usize, usize)>,
+}
+
+impl Taps {
+    fn new(src_w: usize, src_h: usize, width: usize, height: usize) -> Taps {
+        let taps = |n: usize, src_n: usize| -> Vec<(usize, usize)> {
+            (0..n)
+                .map(|i| {
+                    let a = i * src_n / n;
+                    let b = ((i + 1) * src_n / n).max(a + 1).min(src_n);
+                    (a, if b - a > 1 { a + (b - a) / 2 } else { a })
+                })
+                .collect()
+        };
+        Taps { width, same_size: (src_w, src_h) == (width, height), xs: taps(width, src_w), ys: taps(height, src_h) }
+    }
+}
+
+/// Converts the target rows from `first` (even) that `luma` has room for, with the best
+/// instructions this processor has.
+fn convert_rows(taps: &Taps, src: &[u8], stride: usize, first: usize, luma: &mut [u8], chroma: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        fn avx2(taps: &Taps, src: &[u8], stride: usize, first: usize, luma: &mut [u8], chroma: &mut [u8]) {
+            convert_rows_any(taps, src, stride, first, luma, chroma)
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the processor has it.
+            return unsafe { avx2(taps, src, stride, first, luma, chroma) };
+        }
+    }
+    convert_rows_any(taps, src, stride, first, luma, chroma)
+}
+
+#[inline(always)]
+fn convert_rows_any(taps: &Taps, src: &[u8], stride: usize, first: usize, luma: &mut [u8], chroma: &mut [u8]) {
+    let w = taps.width;
+    let mut scaled = if taps.same_size { [Vec::new(), Vec::new()] } else { [vec![0u8; w * 4], vec![0u8; w * 4]] };
+    for (pair, luma) in luma.chunks_mut(w * 2).enumerate() {
+        let y = first + pair * 2;
+        let rows = luma.len() / w;
+        if !taps.same_size {
+            for (i, row) in scaled.iter_mut().enumerate().take(rows) {
+                let (top, bottom) = taps.ys[y + i];
+                average_row(&src[top * stride..], &src[bottom * stride..], &taps.xs, row);
             }
         }
-        if y % 2 == 1 {
-            let row = &mut uv_plane[(y / 2) * w..(y / 2) * w + w];
-            for ((uv, above), below) in row.as_chunks_mut::<2>().0.iter_mut().zip(prev_row.as_chunks::<2>().0).zip(rgb_row.as_chunks::<2>().0) {
-                let s = |c: usize| (above[0][c] + above[1][c] + below[0][c] + below[1][c]) / 4;
-                let (r, g, b) = (s(0), s(1), s(2));
-                uv[0] = (128 + ((-26 * r - 87 * g + 112 * b) >> 8)).clamp(16, 240) as u8;
-                uv[1] = (128 + ((112 * r - 102 * g - 10 * b) >> 8)).clamp(16, 240) as u8;
-            }
+        let row = |i: usize| if taps.same_size { &src[(y + i) * stride..][..w * 4] } else { &scaled[i][..] };
+        for (i, luma) in luma.chunks_exact_mut(w).enumerate() {
+            luma_row(row(i), luma);
         }
-        std::mem::swap(&mut rgb_row, &mut prev_row);
+        if rows == 2 {
+            chroma_row(row(0), row(1), &mut chroma[pair * w..(pair + 1) * w]);
+        }
+    }
+}
+
+/// One row of target pixels, each the average of four source pixels.
+#[inline(always)]
+fn average_row(top: &[u8], bottom: &[u8], xs: &[(usize, usize)], out: &mut [u8]) {
+    let (top, bottom) = (top.as_chunks::<4>().0, bottom.as_chunks::<4>().0);
+    for (out, &(a, b)) in out.as_chunks_mut::<4>().0.iter_mut().zip(xs) {
+        // Two channels at a time, 16 bits each.
+        const EVEN: u32 = 0x00FF_00FF;
+        let p = [top[a], top[b], bottom[a], bottom[b]].map(u32::from_le_bytes);
+        let low: u32 = p.iter().map(|v| v & EVEN).sum();
+        let high: u32 = p.iter().map(|v| v >> 8 & EVEN).sum();
+        *out = (low >> 2 & EVEN | (high >> 2 & EVEN) << 8).to_le_bytes();
+    }
+}
+
+#[inline(always)]
+fn luma_row(bgra: &[u8], luma: &mut [u8]) {
+    for (l, px) in luma.iter_mut().zip(bgra.as_chunks::<4>().0) {
+        let (b, g, r) = (px[0] as u16, px[1] as u16, px[2] as u16);
+        *l = (16 + ((47 * r + 157 * g + 16 * b) >> 8)) as u8; // 16..=235, and the sum fits
+    }
+}
+
+/// The chroma of two rows of pixels, interleaved.
+#[inline(always)]
+fn chroma_row(above: &[u8], below: &[u8], uv: &mut [u8]) {
+    let (above, below) = (above.as_chunks::<8>().0, below.as_chunks::<8>().0);
+    for ((uv, a), z) in uv.as_chunks_mut::<2>().0.iter_mut().zip(above).zip(below) {
+        let s = |c: usize| (a[c] as i32 + a[c + 4] as i32 + z[c] as i32 + z[c + 4] as i32) >> 2;
+        let (b, g, r) = (s(0), s(1), s(2));
+        uv[0] = (128 + ((-26 * r - 87 * g + 112 * b) >> 8)).clamp(16, 240) as u8;
+        uv[1] = (128 + ((112 * r - 102 * g - 10 * b) >> 8)).clamp(16, 240) as u8;
+    }
+}
+
+/// Keeps the NV12 of a picture that changes a part at a time: only what is different from
+/// the picture before is converted, on several cores when there is much of it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct Nv12Picture {
+    taps: Taps,
+    src_h: usize,
+    stride: usize,
+    last: Vec<u8>,
+    nv12: Vec<u8>,
+    threads: usize,
+}
+
+/// A part of the picture to look at: its rows of the last picture and of the NV12.
+struct Band<'a> {
+    first: usize,
+    top: usize,
+    last: &'a mut [u8],
+    luma: &'a mut [u8],
+    chroma: &'a mut [u8],
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl Nv12Picture {
+    /// Target rows in a band: small enough for the processor's cache.
+    const ROWS: usize = 16;
+
+    /// From `src_w` x `src_h` BGRA without padding to `width` x `height`, not larger.
+    pub fn new(src_w: u32, src_h: u32, width: u32, height: u32) -> Nv12Picture {
+        let (w, h) = (width as usize, height as usize);
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        Nv12Picture {
+            taps: Taps::new(src_w as usize, src_h as usize, w, h),
+            src_h: src_h as usize,
+            stride: src_w as usize * 4,
+            last: vec![0; src_w as usize * src_h as usize * 4],
+            nv12: vec![0; w * h + w * h / 2],
+            threads: (cores / 2).clamp(1, 4), // the encoder and the programs shown want some
+        }
+    }
+
+    pub fn nv12(&self) -> &[u8] {
+        &self.nv12
+    }
+
+    /// Takes over what is different in `picture`, of which only `rows` were touched. `all`:
+    /// converts everything. Whether anything changed.
+    pub fn update(&mut self, picture: &[u8], rows: &[std::ops::Range<usize>], all: bool) -> bool {
+        let (w, h) = (self.taps.width, self.taps.ys.len());
+        let (luma, chroma) = self.nv12.split_at_mut(w * h);
+        let (mut last, mut top) = (&mut self.last[..], 0);
+        let mut bands = Vec::new();
+        for (i, (luma, chroma)) in luma.chunks_mut(w * Self::ROWS).zip(chroma.chunks_mut(w * Self::ROWS / 2)).enumerate() {
+            let first = i * Self::ROWS;
+            let next = first + Self::ROWS;
+            let end = if next >= h { self.src_h } else { next * self.src_h / h };
+            let (mine, rest) = std::mem::take(&mut last).split_at_mut((end - top) * self.stride);
+            last = rest;
+            if all || rows.iter().any(|r| r.start < end && r.end > top) {
+                bands.push(Band { first, top, last: mine, luma, chroma });
+            }
+            top = end;
+        }
+        let (taps, stride) = (&self.taps, self.stride);
+        let threads = self.threads.min(bands.len().div_ceil(4));
+        let bands = std::sync::Mutex::new(bands.into_iter());
+        let changed = std::sync::atomic::AtomicBool::new(false);
+        let work = || {
+            loop {
+                let Some(band) = bands.lock().unwrap().next() else { return };
+                let now = &picture[band.top * stride..][..band.last.len()];
+                if all || now != &*band.last {
+                    convert_rows(taps, picture, stride, band.first, band.luma, band.chroma);
+                    band.last.copy_from_slice(now);
+                    changed.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..threads {
+                scope.spawn(work);
+            }
+            work();
+        });
+        changed.into_inner()
     }
 }
 
@@ -536,6 +677,31 @@ mod tests {
         }
     }
 
+    /// Changed a part at a time, the picture is as if converted whole.
+    #[test]
+    fn keeps_up_with_changes() {
+        for ((sw, sh), (w, h)) in [((640u32, 360u32), (640u32, 360u32)), ((641, 361), (640, 360)), ((640, 360), (426, 240)), ((320, 38), (320, 38))] {
+            let stride = sw as usize * 4;
+            let mut picture = noise(stride * sh as usize, 9);
+            let mut kept = Nv12Picture::new(sw, sh, w, h);
+            let whole = |picture: &[u8]| {
+                let mut out = Vec::new();
+                reference::bgra_to_nv12(picture, sw, sh, stride, w, h, &mut out);
+                out
+            };
+            assert!(kept.update(&picture, &[0..sh as usize], false));
+            assert_eq!(kept.nv12(), whole(&picture));
+            assert!(!kept.update(&picture, &[0..sh as usize], false), "nothing changed");
+            for row in [0, 1, 15, 16, 17, sh as usize / 2, sh as usize - 1] {
+                picture[row * stride..(row + 1) * stride].copy_from_slice(&noise(stride, row as u32 + 77));
+                kept.update(&picture, &[row..row + 1], false);
+                assert_eq!(kept.nv12(), whole(&picture), "row {row} of {sw}x{sh} -> {w}x{h}");
+            }
+            assert!(kept.update(&picture, &[], true));
+            assert_eq!(kept.nv12(), whole(&picture));
+        }
+    }
+
     /// Speeds at 1080p: cargo test --release -p kvm-platform conversion_speed -- --ignored --nocapture
     #[test]
     #[ignore]
@@ -552,6 +718,10 @@ mod tests {
             println!("{name}: {:.2} ms", start.elapsed().as_secs_f64() * 1000.0 / 20.0);
         };
         time("bgra_to_nv12", &mut || bgra_to_nv12(&src, w as u32, h as u32, w * 4, w as u32, h as u32, &mut nv12));
+        time("(old) bgra_to_nv12", &mut || reference::bgra_to_nv12(&src, w as u32, h as u32, w * 4, w as u32, h as u32, &mut scaled));
+        let mut kept = Nv12Picture::new(w as u32, h as u32, w as u32, h as u32);
+        time("Nv12Picture, all of it", &mut || _ = kept.update(&src, &[], true));
+        time("Nv12Picture, unchanged", &mut || _ = kept.update(&src, &[0..h], false));
         time("bgra_to_nv12 to 720p", &mut || bgra_to_nv12(&src, w as u32, h as u32, w * 4, 1280, 720, &mut scaled));
         time("(old) bgra_to_nv12 to 720p", &mut || reference::bgra_to_nv12(&src, w as u32, h as u32, w * 4, 1280, 720, &mut scaled));
         time("nv12_to_bgra", &mut || nv12_to_bgra(&nv12, w, h, w, h, &mut bgra));
