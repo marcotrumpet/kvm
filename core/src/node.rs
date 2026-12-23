@@ -193,14 +193,14 @@ impl Node {
     /// paired peer. One at a time: a new connection replaces the current session.
     pub fn accept_remotes(&self, allowed: HashSet<EndpointId>) -> (Link, mpsc::UnboundedReceiver<Event>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        *self.inner.remote_conns.lock().unwrap() = Some((allowed, tx));
-        self.start_link(Target::Accept(rx), Route::Remotes)
+        *self.inner.remote_conns.lock().unwrap() = Some((allowed, tx.clone()));
+        self.start_link(Target::Accept(rx), Route::Remotes(tx))
     }
 
     fn start_link(&self, target: Target, route: Route) -> (Link, mpsc::UnboundedReceiver<Event>) {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let current = Arc::new(Mutex::new(None));
-        let remote = matches!(route, Route::Remotes);
+        let remote = matches!(route, Route::Remotes(_));
         let task = tokio::spawn(maintain(self.clone(), target, remote, current.clone(), events_tx));
         (Link { current, task, route, node: self.inner.clone() }, events_rx)
     }
@@ -444,7 +444,7 @@ enum Route {
     None,
     /// With the sender it registered, to tell it from a newer link's.
     Peer(EndpointId, mpsc::UnboundedSender<Connection>),
-    Remotes,
+    Remotes(mpsc::UnboundedSender<Connection>),
 }
 
 /// `remote`: the sessions are with remote controls, which only control this machine.
@@ -724,7 +724,13 @@ impl Drop for Link {
                     conns.remove(peer);
                 }
             }
-            Route::Remotes => *self.node.remote_conns.lock().unwrap() = None,
+            Route::Remotes(tx) => {
+                // The same here: pairing another remote control starts a new listener first.
+                let mut conns = self.node.remote_conns.lock().unwrap();
+                if conns.as_ref().is_some_and(|(_, current)| current.same_channel(tx)) {
+                    *conns = None;
+                }
+            }
         }
     }
 }

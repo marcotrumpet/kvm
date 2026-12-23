@@ -78,3 +78,22 @@ async fn remote_control_connects_and_types() {
     let refused = tokio::time::timeout(Duration::from_secs(5), next(&mut stranger_events, |e| matches!(e, Event::Connected { .. })));
     assert!(refused.await.is_err(), "an untrusted device connected");
 }
+
+/// Pairing another remote control replaces the listener: the old one, dropped after the new
+/// one started, must not take the new one's route with it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn a_second_remote_control_does_not_shut_out_both() {
+    let computer = node("second-computer").await;
+    let (tablet, phone) = (node("second-tablet").await, node("second-phone").await);
+
+    let (first, _) = computer.accept_remotes(HashSet::from([tablet.id()]));
+    let (_second, mut events) = computer.accept_remotes(HashSet::from([tablet.id(), phone.id()]));
+    drop(first);
+
+    for remote in [&tablet, &phone] {
+        let (_link, _remote_events) = remote.dial(computer.id());
+        let id = remote.id();
+        next(&mut events, |e| matches!(e, Event::Connected { peer, .. } if *peer == id)).await;
+    }
+}
