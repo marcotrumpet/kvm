@@ -1,8 +1,8 @@
 # KVM
 
 Share one mouse and keyboard between computers, peer to peer, on the same network or
-over the internet. A menu bar app on macOS, a tray app on Windows and Linux (untested on
-real machines so far, see below), plus an iPhone and iPad app that controls a computer.
+over the internet. A menu bar app on macOS, a tray app on Windows and Linux (hardly
+tested on real machines so far, see below), plus an iPhone and iPad app that controls a computer.
 
 - **Switching**: a global shortcut, pushing the pointer past the side of the screen the other
   computer is on (Mac to Mac, any number of displays), or hovering over its screen in the viewer.
@@ -110,14 +110,17 @@ locks the pointer to the app, otherwise the iPad pointer points at the picture).
 
 ## Windows and Linux
 
-> **Untested on real machines.** The Windows app has never been run by a person: it builds,
-> and its tests pass, on GitHub's machines (CI). The Linux app is also run for real, but only
-> in a test desktop (`desktop/linux/test/run.sh`: Xorg on a dummy graphics card, in Docker),
-> where typing, clicking, edges, the clipboard, sound, the screen and its layout are read
-> back; the iPhone app (in the simulator) paired with it, typed, clicked and fitted its
-> screen. Not covered there, so unknown until tried on a PC: encoding on a graphics card, real
-> monitors' scaling and extra screens, each desktop's own locking and shortcuts, turning the
-> display on, Wake-on-LAN. Reports and logs (tray menu > Show Log) are welcome.
+> **Hardly tested on real machines.** The Windows app has never been run by a person: it
+> builds, and its tests pass, on GitHub's machines (CI). The Linux app has been tried on
+> one PC (Ubuntu 26.04, Xfce on Xorg, Intel graphics), in version 0.24.5: pairing with a
+> Mac, control, the shared screen and the tray icon worked. What was added since has only
+> run in a test desktop (`desktop/linux/test/run.sh`: Xorg on a dummy graphics card, in
+> Docker), where typing, clicking, edges, the clipboard, sound, the screen and its layout
+> are read back; the iPhone app (in the simulator) paired with it, typed, clicked and
+> fitted its screen. Not covered there, so unknown until tried on a PC: encoding on a
+> graphics card, real monitors' scaling and extra screens, each desktop's own locking and
+> shortcuts, turning the display on, Wake-on-LAN. Reports and logs (tray menu > Show Log)
+> are welcome.
 
 A tray app that pairs with a Mac as its other computer: share mouse and keyboard both ways
 (Ctrl+Alt+K switches, like the Mac's shortcut), and the clipboard: text, and files copied in

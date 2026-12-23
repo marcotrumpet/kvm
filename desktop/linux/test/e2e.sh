@@ -68,5 +68,22 @@ check "fitted again" '[ "$(layout)" != "$before" ]'
 kill $app; wait $app
 check "put back when told to quit" '[ "$(layout)" = "$before" ]'
 wait $viewing
+
+# The screen's size changed after the app started (a script at sign-in, say), then again
+# while controlled: the pointer still gets everywhere.
+at_corner() { [ "$(xdotool getmouselocation | cut -d' ' -f1,2)" = "x:1919 y:1079" ]; }
+soon() { for _ in $(seq 60); do "$@" && return; sleep 0.25; done; xdotool getmouselocation; false; }
+xrandr --output DUMMY1 --off --output DUMMY0 --mode 1280x1024
+start
+xrandr --output DUMMY0 --mode 1920x1080; sleep 1
+# Pushed to the corner again and again, so it doesn't matter when the connection is made.
+run 40 --do "enter$(printf '; move 5000 5000; wait 500%.0s' $(seq 70))" & controlling=$!
+check "pointer follows a new screen size" 'soon at_corner'
+xrandr --output DUMMY0 --mode 1280x1024; sleep 1
+check "a smaller one while controlled" '! at_corner'
+xrandr --output DUMMY0 --mode 1920x1080
+check "and a bigger one" 'soon at_corner'
+kill -INT $controlling 2>/dev/null; pkill -INT -x kvm-cli; wait $controlling
+kill $app
 [ $failed = 0 ] || cat $XDG_CONFIG_HOME/kvm/kvm.log
 exit $failed
