@@ -63,7 +63,16 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
     /// The frame rate streamed: the rung's, or less when the encoder is too slow for it.
     private var fps: Int { ladder.isEmpty ? 60 : fps(of: ladder[level]) }
     private var appliedFps = 0
-    private var prefer = VideoPreference.balanced
+    /// What the viewer asked for, and what goes for now (see `penUsed`).
+    private var asked = VideoPreference.balanced
+    private var maxFps = 60
+    private var prefer: VideoPreference { drawing && asked == .balanced ? .frameRate : asked }
+    private var drawing = false
+    private var drawsUntil = 0.0
+    private let penSeen = OSAllocatedUnfairLock(initialState: 0.0)
+    /// How long after the last pen event the picture is still for drawing. Long, as going back
+    /// and forth between two strokes would cost a new encoder and a keyframe each time.
+    private static let drawingLasts = 10.0
     /// Bits per pixel per frame below which a rung looks bad (step down), and the headroom
     /// needed to step back up. Low, because a desktop is mostly static and H.264 spends
     /// almost nothing on unchanged areas.
@@ -312,8 +321,9 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
             self.capturesCursor = capturesCursor
             nativeSize = native
             fullSize = full
-            prefer = params.prefer
-            ladder = ScreenHost.ladder(maxFps: max(params.fps, 1), prefer: params.prefer)
+            asked = params.prefer
+            maxFps = max(params.fps, 1)
+            ladder = ScreenHost.ladder(maxFps: maxFps, prefer: prefer)
             level = pick(current: 0)
             appliedFps = fps
             return Level(scale: ladder[level].scale, fps: fps)
@@ -379,6 +389,44 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         }
     }
 
+    /// Any thread: the viewer's stylus is near or drawing. A stroke has to follow the hand:
+    /// unless the viewer chose otherwise, frames come before sharpness for a while.
+    func penUsed() {
+        let now = CACurrentMediaTime()
+        let news = penSeen.withLock { last -> Bool in // it comes many times a second
+            guard now - last > 0.5 else { return false }
+            last = now
+            return true
+        }
+        guard news else { return }
+        queue.async { [self] in
+            drawsUntil = now + ScreenHost.drawingLasts
+            guard !drawing else { return }
+            setDrawing(true)
+            endDrawingWhenIdle()
+        }
+    }
+
+    /// On `queue`.
+    private func endDrawingWhenIdle() {
+        queue.asyncAfter(deadline: .now() + max(drawsUntil - CACurrentMediaTime(), 0.1)) { [weak self] in
+            guard let self else { return }
+            if CACurrentMediaTime() < drawsUntil { endDrawingWhenIdle() } else { setDrawing(false) }
+        }
+    }
+
+    /// On `queue`.
+    private func setDrawing(_ on: Bool) {
+        let before = prefer
+        drawing = on
+        guard prefer != before, encoder != nil, fullSize != .zero else { return }
+        ladder = ScreenHost.ladder(maxFps: maxFps, prefer: prefer)
+        level = 0
+        let next = pick(current: 0)
+        let size = CGSize(width: Int(fullSize.width * ladder[next].scale) & ~1, height: Int(fullSize.height * ladder[next].scale) & ~1)
+        if size == encoderSize, fps(of: ladder[next]) == appliedFps { level = next } else { change(to: next) }
+    }
+
     /// On `queue`: the bitrate or the encoder's budget changed: stream what fits them now.
     private func retune() {
         let next = pick(current: level)
@@ -416,8 +464,9 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         }
         wantsAudio = params.audio // applied with the capture settings below
         fullSize = ScreenHost.fit(nativeSize, params)
-        prefer = params.prefer
-        ladder = ScreenHost.ladder(maxFps: max(params.fps, 1), prefer: params.prefer)
+        asked = params.prefer
+        maxFps = max(params.fps, 1)
+        ladder = ScreenHost.ladder(maxFps: maxFps, prefer: prefer)
         let next = pick(current: 0)
         Log.info("viewer settings: up to \(params.maxWidth)x\(params.maxHeight) @ \(params.fps) fps, \(params.bitrateKbps) kbit/s, prefer \(params.prefer)")
         change(to: next)
@@ -576,8 +625,9 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
             nativeSize = native
             fullSize = full
             grabbedDisplay = id
-            prefer = params.prefer
-            ladder = ScreenHost.ladder(maxFps: 10, prefer: params.prefer)
+            asked = params.prefer
+            maxFps = 10
+            ladder = ScreenHost.ladder(maxFps: maxFps, prefer: prefer)
             level = pick(current: 0)
             appliedFps = fps
             return Level(scale: ladder[level].scale, fps: fps)

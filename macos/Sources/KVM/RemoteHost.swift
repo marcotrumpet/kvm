@@ -154,7 +154,9 @@ final class RemoteHost {
         case .gesture(let g):
             if isControlled() { injector.gesture(g) }
         case .pen(let p):
-            if isControlled() { injector.pen(p) }
+            guard isControlled() else { break }
+            injector.pen(p)
+            if p.phase != .away { screenHost.penUsed() }
         case .pointerAbs(let x, let y, let display):
             if isControlled() { injector.warp(x: x, y: y, display: display) }
         case .confine(let display, let edges):

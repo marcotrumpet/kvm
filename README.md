@@ -116,7 +116,8 @@ its rotation, from an Apple Pencil Pro), all the points it reads between two fra
 pointer before it touches on iPads that sense that. It draws right where it touches, in
 trackpad mode too, and the palm can rest on the screen. The newest bit of the stroke shows in
 grey at once, until the Mac's own comes with the picture (Settings > Show the stroke right
-away). Double-tapping it switches between pen
+away). While it draws, and for ten seconds after, Auto quality gives up sharpness before frames.
+Double-tapping it switches between pen
 and eraser (unless double taps are off in the iPad's Settings); how hard to press for a full
 stroke is in the app's Settings; ⇧ on the key bar holds for the next line. On Windows and Linux,
 and on Macs with an older KVM, it clicks and drags.
