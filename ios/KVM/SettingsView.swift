@@ -102,6 +102,10 @@ struct SettingsView: View {
                     }
                     .disabled(tipsReset)
                 }
+
+                Section {
+                    Link("Privacy Policy", destination: URL(string: "https://github.com/marcotrumpet/kvm/blob/main/docs/privacy.md")!)
+                }
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
