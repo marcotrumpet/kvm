@@ -14,6 +14,7 @@ struct SettingsView: View {
     @AppStorage("sendMicrophone") private var sendMicrophone = false
     @AppStorage("viewOnly") private var viewOnly = false
     @AppStorage("autoKeyboard") private var autoKeyboard = true
+    @AppStorage("pencilTrail") private var pencilTrail = true
     @AppStorage("pencilPressure") private var pencilPressure = PencilPressure.medium.rawValue
     @State private var tipsReset = false
     private let lastResolution = Prefs.lastDefaultResolution
@@ -78,10 +79,11 @@ struct SettingsView: View {
                         Picker("Pressure for a full stroke", selection: $pencilPressure) {
                             ForEach(PencilPressure.allCases, id: \.rawValue) { Text($0.title).tag($0.rawValue) }
                         }
+                        Toggle("Show the stroke right away", isOn: $pencilTrail)
                     } header: {
                         Text("Apple Pencil")
                     } footer: {
-                        Text("On a Mac, Apple Pencil works as a drawing tablet's pen, with pressure and tilt in apps that use them. Double-tap it to switch between pen and eraser. On other computers it clicks and drags.")
+                        Text("On a Mac, Apple Pencil works as a drawing tablet's pen, with pressure and tilt in apps that use them. Double-tap it to switch between pen and eraser. On other computers it clicks and drags. The stroke shows in grey right away, then the computer's own takes its place.")
                     }
                 }
 

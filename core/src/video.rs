@@ -191,6 +191,11 @@ async fn send_frame(conn: &Connection, seq: u64, keyframe: bool, payload: &[u8])
 ///   creep persists;
 /// - remembers the rate where the link last overshot (`ceiling`): it climbs quickly to a
 ///   margin below it, then only very slowly, and probes past it only after a long calm.
+///
+/// Wi-Fi whose radio keeps leaving the channel (AWDL: AirDrop, Continuity) delivers late at any
+/// rate, and would drag the rate to the floor one cut at a time. A real queue shrinks when the
+/// rate drops; if delivery is as late as before a cut, the lateness isn't ours: the controller
+/// goes back to the rate it had, and allows for that much from then on.
 pub(crate) struct RateController {
     kbps: f64,
     max_kbps: f64,
@@ -209,7 +214,24 @@ pub(crate) struct RateController {
     ceiling: Option<f64>,
     /// Since when the link has been calm (no creep) while at the ceiling's margin.
     calm_since: Option<Instant>,
+    /// The rate and mean delivery time before the cut whose effect is being watched.
+    cut: Option<(f64, f64)>,
+    /// Extra delivery delay that lower rates were seen not to help. Fades, to be learned
+    /// again if the link still has it.
+    jitter_ms: f64,
 }
+
+/// The rate has to be down to this fraction before judging whether that helped...
+const RELIEF_RATE: f64 = 0.8;
+/// ... and delivery to this fraction of what it was for it to have helped.
+const RELIEF_DELIVERY: f64 = 0.75;
+/// Later than this, or with more frames skipped, it is a queue whatever else.
+const JITTER_MAX_MS: f64 = 80.0;
+const JITTER_BUSY: u32 = 6;
+const JITTER_FADE: f64 = 0.995;
+/// ... and on ticks when frames weren't late at all: a link that got steady again has to show
+/// its queue building early.
+const JITTER_FADE_STEADY: f64 = 0.95;
 
 /// Extra delivery delay over the baseline, on two ticks in a row, at which climbing stops.
 const CREEP_MS: f64 = 15.0;
@@ -242,6 +264,33 @@ impl RateController {
             slow_start: true,
             ceiling: None,
             calm_since: None,
+            cut: None,
+            jitter_ms: 0.0,
+        }
+    }
+
+    /// The link is late or busy: whether earlier cuts show that a lower rate doesn't help.
+    /// If so, undoes them; if not, remembers where this one starts from.
+    fn not_ours(&mut self, stats: LinkStats, base: f64, now: Instant) -> bool {
+        let Some(mean) = stats.mean_delivery_ms else { return false };
+        match self.cut {
+            Some((from, _)) if self.kbps > from * RELIEF_RATE => false, // too early to tell
+            Some((from, was)) if mean >= was * RELIEF_DELIVERY && mean < JITTER_MAX_MS && stats.refused <= JITTER_BUSY => {
+                self.kbps = from;
+                self.jitter_ms = self.jitter_ms.max(mean - base);
+                self.cut = None;
+                self.ceiling = None;
+                self.calm_since = None;
+                self.last_mean_ms = None;
+                self.delayed_ticks = 0;
+                self.creeping_ticks = 0;
+                self.hold_until = Some(now + HOLD_AFTER_DECREASE);
+                true
+            }
+            _ => {
+                self.cut = Some((self.kbps, mean));
+                false
+            }
         }
     }
 
@@ -252,7 +301,11 @@ impl RateController {
     /// Returns the new bitrate when it changed meaningfully.
     pub fn tick(&mut self, stats: LinkStats, now: Instant) -> Option<u32> {
         let before = self.kbps;
-        let mut congested = stats.refused >= BUSY_THRESHOLD;
+        let steady = stats.mean_delivery_ms.zip(self.base_ms).is_some_and(|(mean, base)| mean - base < self.jitter_ms * 0.5);
+        self.jitter_ms *= if steady { JITTER_FADE_STEADY } else { JITTER_FADE };
+        // The gaps that make frames late also make a few of them wait.
+        let busy = if self.jitter_ms > CREEP_MS { JITTER_BUSY + 1 } else { BUSY_THRESHOLD };
+        let mut congested = stats.refused >= busy;
         // Delivery over the baseline on this tick and the one before (the smaller of the
         // two, so a single spike doesn't count).
         let mut creep = 0.0;
@@ -260,14 +313,14 @@ impl RateController {
             let base = self.base_ms.map_or(mean, |b| b.min(mean) * 1.002);
             self.base_ms = Some(base);
             let threshold = QUEUEING_THRESHOLD_MS.max(base * 0.5);
-            if mean - base > threshold {
+            if mean - base - self.jitter_ms > threshold {
                 self.delayed_ticks += 1;
             } else {
                 self.delayed_ticks = 0;
             }
             congested |= self.delayed_ticks >= DELAY_TICKS;
             if let Some(last) = self.last_mean_ms {
-                creep = (mean.min(last) - base).max(0.0);
+                creep = (mean.min(last) - base - self.jitter_ms).max(0.0);
             }
         }
         self.last_mean_ms = stats.mean_delivery_ms;
@@ -282,7 +335,10 @@ impl RateController {
         if creep > creep_limit {
             self.calm_since = None;
         }
-        if congested {
+        let late = congested || self.creeping_ticks >= CREEP_TICKS;
+        if late && self.not_ours(stats, base, now) {
+            // Back at the rate before the cuts.
+        } else if congested {
             self.ceiling = Some(before);
             self.kbps = (self.kbps * DECREASE).max(MIN_KBPS as f64);
             self.hold_until = Some(now + HOLD_AFTER_DECREASE);
@@ -627,6 +683,33 @@ mod tests {
             t += RATE_TICK;
         }
         assert!(rc.kbps() > overshoot, "still at {} after a long calm", rc.kbps());
+    }
+
+    #[test]
+    fn lateness_that_a_lower_rate_does_not_help_does_not_drag_it_down() {
+        // An iPad on fast Wi-Fi with AWDL on, as in the log (2026-12-24): frames came 25-60 ms
+        // late whatever the rate, which went from 12 Mbit/s to the floor in 45 s.
+        let seen = [
+            (3, 41.0), (0, 11.0), (1, 26.0), (0, 24.0), (2, 38.0), (0, 25.0), (2, 57.0), (0, 30.0), (0, 90.0), (0, 12.0),
+            (3, 43.0), (0, 38.0), (3, 35.0), (4, 46.0), (0, 39.0), (0, 36.0), (0, 36.0), (4, 43.0), (0, 38.0), (0, 50.0),
+            (0, 38.0), (0, 40.0), (0, 45.0), (0, 60.0), (0, 46.0), (0, 42.0), (0, 51.0), (0, 59.0),
+        ];
+        let mut rc = RateController::new(40_000);
+        let mut t = Instant::now();
+        let mut rates = Vec::new();
+        for (refused, ms) in seen.into_iter().cycle().take(360) {
+            rc.tick(LinkStats { refused, mean_delivery_ms: Some(ms) }, t);
+            t += RATE_TICK;
+            rates.push(rc.kbps());
+        }
+        assert!(*rates.iter().min().unwrap() >= 5_000, "{rates:?}");
+        assert!(*rates[60..].iter().min().unwrap() >= 8_000, "{rates:?}");
+        // The link getting narrow is still noticed: found with a small overshoot, then kept to.
+        let (rates, _) = simulate(&mut rc, &mut t, 80, 4_000.0);
+        assert!(rates[20..].iter().all(|r| *r <= 4_800), "{rates:?}");
+        // ... and once settled, without sawing: at most the odd probe in two minutes.
+        let (rates, hard) = simulate(&mut rc, &mut t, 240, 4_000.0);
+        assert!(hard <= 1, "{hard} hard back-offs: {rates:?}");
     }
 
     #[test]

@@ -1146,7 +1146,7 @@ final class RemoteViewController: UIViewController {
         fingers = [move, scroll, tap, twoFingerTap, hold, pinch, rotation, swipe]
 
         let pencil = PencilRecognizer(target: nil, action: nil)
-        pencil.onTouches = { [weak self] in self?.pencilTouched($0, $1) }
+        pencil.onTouches = { [weak self] in self?.pencilTouched($0, $1, next: $2) }
         videoView.addGestureRecognizer(pencil)
         let pencilHover = UIHoverGestureRecognizer(target: self, action: #selector(pencilHover(_:)))
         pencilHover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
@@ -1160,7 +1160,7 @@ final class RemoteViewController: UIViewController {
     // MARK: Apple Pencil
 
     /// Always right where it touches, in trackpad mode too.
-    private func pencilTouched(_ phase: PenEvent.Phase, _ touches: [UITouch]) {
+    private func pencilTouched(_ phase: PenEvent.Phase, _ touches: [UITouch], next: [UITouch]) {
         if phase == .down {
             guard screenOn, videoView.videoSize != .zero else { return } // nothing to point at
             stopMomentum()
@@ -1181,6 +1181,16 @@ final class RemoteViewController: UIViewController {
                                        altitude: t.altitudeAngle, azimuth: t.azimuthAngle(in: videoView), roll: roll)
             }
             sendPen(phase, samples)
+            if Prefs.pencilTrail, !erasing {
+                let trail = videoView.trail
+                let points = touches.map { $0.preciseLocation(in: videoView) }
+                switch phase {
+                case .down: points.first.map(trail.begin)
+                case .move: trail.extend(points, predicted: next.map { $0.preciseLocation(in: videoView) },
+                                         width: 1 + 2 * (samples.last?.pressure ?? 0))
+                default: trail.end()
+                }
+            }
         } else {
             if let t = touches.last { point(at: t.preciseLocation(in: videoView)) }
             if phase != .move { core?.sendButton(0, down: phase == .down) }
@@ -1767,6 +1777,7 @@ private final class VideoView: UIView {
     var videoSize = CGSize.zero { didSet { setNeedsLayout() } }
     /// The computer's pointer, drawn over the picture (zoomed with it).
     private let cursorLayer = RemoteCursorLayer()
+    let trail = PencilTrail()
     var cursor = RemoteCursor() { didSet { cursorLayer.show(cursor, in: pictureRect, flipped: true) } }
 
     override init(frame: CGRect) {
@@ -1774,6 +1785,7 @@ private final class VideoView: UIView {
         displayLayer.videoGravity = .resizeAspect
         backgroundColor = .black
         cursorLayer.contentsScale = UIScreen.main.scale
+        layer.addSublayer(trail)
         layer.addSublayer(cursorLayer)
     }
 
@@ -1928,6 +1940,11 @@ enum Prefs {
     static var autoKeyboard: Bool {
         get { defaults.object(forKey: "autoKeyboard") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "autoKeyboard") }
+    }
+
+    static var pencilTrail: Bool {
+        get { defaults.object(forKey: "pencilTrail") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "pencilTrail") }
     }
 
     static var pencilPressure: PencilPressure {
