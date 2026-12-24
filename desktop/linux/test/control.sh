@@ -67,7 +67,7 @@ check "from there, coming back at its left side" 'soon "grep -q \"PointerAbs { x
 check "back where that side is" 'soon "[ \"\$(at)\" = \"x:3196 y:540\" ]"'
 xdotool mousemove_relative 60 0; sleep 0.3
 check "and staying here" '! xdotool mousemove_relative 60 0 || [ "$(got one ^Entered)" = $((entered + 1)) ]'
-xdotool keydown shift mousemove 1000 440 mousemove_relative 1 0 sleep 0.2 mousemove 3199 440 mousemove_relative 90 0 keyup shift; sleep 0.3
+xdotool keydown shift mousemove 1000 440 mousemove_relative 1 0 sleep 0.2 mousemove 3199 440 mousemove_relative 90 0 sleep 0.2 keyup shift; sleep 0.3
 check "nor with a key held" '[ "$(got one ^Entered)" = $((entered + 1)) ]'
 
 printf 'per tutti' | xclip -selection clipboard >/dev/null 2>&1
