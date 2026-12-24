@@ -45,6 +45,8 @@ for case in "${cases[@]}"; do
     export XDG_CONFIG_HOME=$dir/config
     cp "$builds/kvm-9.0.0" bin/kvm
     python3 -m http.server 8099 --bind 127.0.0.1 -d www >requests 2>&1 & server=$!
+    # Listening before the app looks for updates: it looks once, then an hour later.
+    soon 20 "(: </dev/tcp/127.0.0.1/8099) 2>/dev/null" || { echo "FAIL  the feed's server doesn't start"; exit 1; }
     case $case in
     good)
         offer "$builds/kvm-9.1.0" 9.1.0
@@ -56,36 +58,36 @@ for case in "${cases[@]}"; do
         check "waits while someone controls this computer" 'is 9.0.0 && log | grep -q "9.1.0 is ready"'
         check "then installs the new version" 'soon 45 "is 9.1.0"'
         check "which runs in its place" 'soon 20 "log | grep -q \"KVM 9.1.0 started\"" && running && [ "$(pgrep -x kvm)" = $pid ]'
-        check "and stays" 'soon 25 "log | grep -q \"updated to 9.1.0\""; sleep 1; is 9.1.0 && running && clean'
+        check "and stays" 'soon 25 "log | grep -q \"updated to 9.1.0\"" && sleep 1 && is 9.1.0 && running && clean'
         ;;
     bad)
         pretend /bin/true 9.2.0; offer fake 9.2.0
         bin/kvm &
-        check "a version that ends at once is undone" 'soon 60 "log | grep -q \"putting the previous one back\""; sleep 3; is 9.0.0 && running'
+        check "a version that ends at once is undone" 'soon 60 "log | grep -q \"putting the previous one back\"" && sleep 3 && is 9.0.0 && running'
         check "and not tried again" 'soon 10 "log | grep -q \"not trying it again\"" && clean ".kvm.failed-update
 kvm"'
         ;;
     hang)
         pretend /usr/bin/yes 9.2.0; offer fake 9.2.0
         bin/kvm &
-        check "a version that hangs is undone" 'soon 160 "log | grep -q \"putting the previous one back\""; sleep 3; is 9.0.0 && running'
+        check "a version that hangs is undone" 'soon 160 "log | grep -q \"putting the previous one back\"" && sleep 3 && is 9.0.0 && running'
         ;;
     forged)
         offer "$builds/kvm-9.1.0" 9.1.0 changed
         bin/kvm &
-        check "a changed archive is refused" 'soon 20 "log | grep -q \"signed by\""; sleep 35; is 9.0.0 && running && clean'
+        check "a changed archive is refused" 'soon 20 "log | grep -q \"signed by\"" && sleep 35 && is 9.0.0 && running && clean'
         ;;
     old)
         offer "$builds/kvm-9.0.0" 9.3.0
         bin/kvm &
-        check "an old version passed off as new is refused" 'soon 20 "log | grep -q \"version 9.3.0\$\""; sleep 35; is 9.0.0 && running && clean'
+        check "an old version passed off as new is refused" 'soon 20 "log | grep -q \"version 9.3.0\$\"" && sleep 35 && is 9.0.0 && running && clean'
         ;;
     off)
         echo '{"auto_update": false}' > config/kvm/config.json
         offer "$builds/kvm-9.1.0" 9.1.0
         mkdir answers; printf '#!/bin/sh\necho "$@" >> %s/asked\nexit 1\n' "$dir" > answers/zenity; chmod +x answers/zenity
         PATH=$dir/answers:$PATH bin/kvm &
-        check "asks when it isn't automatic, and takes no for an answer" 'soon 20 "grep -q \"9.1.0 is available\" asked"; sleep 35; is 9.0.0 && running && clean'
+        check "asks when it isn't automatic, and takes no for an answer" 'soon 20 "grep -q \"9.1.0 is available\" asked" && sleep 35 && is 9.0.0 && running && clean'
         ;;
     esac
     [ $failed = 0 ] || { log | tail -20; ls -la bin; }
