@@ -198,6 +198,8 @@ async fn main() -> Result<()> {
     let (mut sounds, mut sound_bytes, mut positions, mut position) = (0u64, 0u64, 0u64, (0, 0, false, 0));
     let mut tick = tokio::time::interval(Duration::from_secs(1));
 
+    // One for the whole loop: a new one each time round misses a signal that comes in between.
+    let mut stop = std::pin::pin!(tokio::signal::ctrl_c());
     loop {
         tokio::select! {
             Some(event) = events.recv() => match event {
@@ -341,7 +343,7 @@ async fn main() -> Result<()> {
                     report_latency(&mut latencies);
                 }
             }
-            _ = tokio::signal::ctrl_c() => break,
+            _ = &mut stop => break,
         }
     }
     drop(link);
@@ -356,6 +358,8 @@ async fn host_remotes(node: Node, allow: Vec<EndpointId>) -> Result<()> {
     let mut allowed: std::collections::HashSet<_> = allow.into_iter().collect();
     let mut node_events = node.events().expect("events taken once");
     let (mut link, mut events) = node.accept_remotes(allowed.clone());
+    // One for the whole loop: a new one each time round misses a signal that comes in between.
+    let mut stop = std::pin::pin!(tokio::signal::ctrl_c());
     loop {
         tokio::select! {
             Some(event) = node_events.recv() => {
@@ -375,7 +379,7 @@ async fn host_remotes(node: Node, allow: Vec<EndpointId>) -> Result<()> {
                 Event::Latency(_) => {}
                 other => println!("{other:?}"),
             },
-            _ = tokio::signal::ctrl_c() => break,
+            _ = &mut stop => break,
         }
     }
     drop(link);
@@ -391,6 +395,8 @@ async fn watch_node(node: Node, pair: Option<EndpointId>, accept: bool) -> Resul
     if let Some(peer) = pair {
         node.request_pairing(peer, false);
     }
+    // One for the whole loop: a new one each time round misses a signal that comes in between.
+    let mut stop = std::pin::pin!(tokio::signal::ctrl_c());
     loop {
         tokio::select! {
             Some(event) = events.recv() => {
@@ -403,7 +409,7 @@ async fn watch_node(node: Node, pair: Option<EndpointId>, accept: bool) -> Resul
                     _ => {}
                 }
             }
-            _ = tokio::signal::ctrl_c() => break,
+            _ = &mut stop => break,
         }
     }
     node.close().await;
