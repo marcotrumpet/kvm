@@ -31,12 +31,24 @@ final class Awdl {
         FileManager.default.fileExists(atPath: plistPath) && FileManager.default.fileExists(atPath: helperPath)
     }
 
+    /// launchd has the helper's service: its files alone do nothing until the next restart.
+    private static var isLoaded: Bool {
+        let launchctl = Process()
+        launchctl.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        launchctl.arguments = ["print", "system/\(label)"]
+        launchctl.standardOutput = FileHandle.nullDevice
+        launchctl.standardError = FileHandle.nullDevice
+        guard (try? launchctl.run()) != nil else { return true } // can't tell
+        launchctl.waitUntilExit()
+        return launchctl.terminationStatus == 0
+    }
+
     /// Installed and running the same code as the helper bundled with this build. Compares
     /// code hashes rather than bytes: re-signing changes the bytes but not the code.
     static var isCurrent: Bool {
         guard isInstalled, let bundled = bundledHelper,
               let installedHash = Admin.codeHash(helperPath) else { return false }
-        return Admin.codeHash(bundled) == installedHash
+        return Admin.codeHash(bundled) == installedHash && isLoaded
     }
 
 
@@ -180,6 +192,13 @@ final class Awdl {
         Bundle.main.url(forResource: "kvm-awdl-helper", withExtension: nil)?.path
     }
 
+    /// `bootout` returns before the old service is gone, and until then `bootstrap` fails with
+    /// an "Input/output error": keep trying for a while (longer on a busy Mac).
+    static func bootstrap(_ domain: String, _ plist: String) -> String {
+        let command = "/bin/launchctl bootstrap \(domain) \(Admin.quote(plist))"
+        return "{ n=0; until \(command) 2>/dev/null; do n=$((n+1)); [ $n -lt 20 ] || { \(command); exit; }; /bin/sleep 1; done; }"
+    }
+
     /// `runAsRoot`: `Admin.run` (main thread, blocks it) or an `Admin.Prompt`'s (any other).
     private static func install(runAsRoot: (String) throws -> Void = { try Admin.run($0) }) throws {
         guard let bundled = bundledHelper else {
@@ -213,7 +232,7 @@ final class Awdl {
             "/usr/bin/printf '%s' \(Admin.quote(xml)) > \(Admin.quote(plistPath))",
             "/usr/sbin/chown root:wheel \(Admin.quote(plistPath))",
             "/bin/chmod 644 \(Admin.quote(plistPath))",
-            "/bin/launchctl bootstrap system \(Admin.quote(plistPath))",
+            bootstrap("system", plistPath),
         ].joined(separator: " && "))
         Log.info("AWDL helper installed")
     }
