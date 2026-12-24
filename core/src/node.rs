@@ -514,7 +514,12 @@ async fn maintain(
             previous.shutdown("replaced by new connection").await;
         }
 
-        let session = match Session::establish(conn, dialer, remote, &node.name, events.clone()).await {
+        let publish = |session: &Session| {
+            info!("session with {} established", session.peer().fmt_short());
+            *current.lock().unwrap() = Some(session.clone());
+            session.announce();
+        };
+        let session = match Session::establish(conn, dialer, remote, &node.name, events.clone(), publish).await {
             Ok(session) => session,
             Err(err) => {
                 warn!("handshake failed: {err:#}");
@@ -523,10 +528,7 @@ async fn maintain(
                 continue;
             }
         };
-        info!("session with {} established", session.peer().fmt_short());
         backoff = RETRY_MIN;
-        *current.lock().unwrap() = Some(session.clone());
-        session.announce();
 
         if dialer {
             session.finished().await;

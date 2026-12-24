@@ -97,3 +97,25 @@ async fn viewer_draws_the_host_pointer() {
     next(&mut host_events, |e| *e == Event::VideoStopped).await;
     assert!(!to_viewer.send_cursor(1, 1, true, 1));
 }
+
+/// What a viewer asks for in the same moment it connects finds the session there: or the app
+/// would think it can't send the pointer, and keep it in the picture.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn the_session_is_there_for_its_first_events() {
+    // The host dials (the smaller id does), so the request comes right behind the handshake.
+    let (mut host, mut viewer) = (node("first").await, node("second").await);
+    if host.id() > viewer.id() {
+        std::mem::swap(&mut host, &mut viewer);
+    }
+    for round in 0..15 {
+        let (to_host, mut viewer_events) = viewer.link(host.id());
+        let (to_viewer, mut host_events) = host.link(viewer.id());
+        next(&mut viewer_events, |e| matches!(e, Event::Connected { .. })).await;
+        to_host.request_video(params(DRAWS_CURSOR));
+        let first = next(&mut host_events, |e| matches!(e, Event::Connected { .. } | Event::VideoRequested(_))).await;
+        assert!(matches!(first, Event::Connected { .. }), "round {round}: asked before it was connected");
+        next(&mut host_events, |e| matches!(e, Event::VideoRequested(_))).await;
+        assert!(to_viewer.cursor_supported(), "round {round}");
+    }
+}

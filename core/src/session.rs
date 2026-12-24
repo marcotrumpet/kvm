@@ -207,12 +207,15 @@ pub struct Session {
 impl Session {
     /// Runs the handshake on a fresh connection and starts the session tasks.
     /// `peer_is_remote`: see [`Shared::peer_is_remote`].
+    /// `publish` runs before anything the peer sends is read: what it asks for right after
+    /// the handshake must find the session where the app looks for it.
     pub(crate) async fn establish(
         conn: Connection,
         dialer: bool,
         peer_is_remote: bool,
         name: &str,
         events: EventTx,
+        publish: impl FnOnce(&Session),
     ) -> Result<Session> {
         let (send, recv, peer_name) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             let hello = protocol::encode_frame(&Control::Hello {
@@ -267,6 +270,9 @@ impl Session {
         });
         send.set_priority(video::CONTROL_PRIORITY).ok();
 
+        let session = Session { shared: shared.clone(), supervisor: Arc::default() };
+        publish(&session);
+
         let tasks = vec![
             tokio::spawn(write_loop(send, control_rx)),
             tokio::spawn(control_loop(shared.clone(), recv)),
@@ -275,8 +281,8 @@ impl Session {
             tokio::spawn(path_loop(shared.clone())),
             tokio::spawn(uni_loop(shared.clone())),
         ];
-        let supervisor = tokio::spawn(supervise(shared.clone(), tasks));
-        Ok(Session { shared, supervisor: Arc::new(Mutex::new(Some(supervisor))) })
+        *session.supervisor.lock().unwrap() = Some(tokio::spawn(supervise(shared, tasks)));
+        Ok(session)
     }
 
     pub fn peer(&self) -> EndpointId {
