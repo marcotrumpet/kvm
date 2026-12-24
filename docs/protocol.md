@@ -41,7 +41,8 @@ gesture events).
 side: its user took the machine back; the receiver stops controlling and viewing it, and
 the sender has already released its input and stopped sharing) ·
 `TextFocus{editing, secure}` (host to a viewer that set `VideoParams.codecs` bit 2 and
-controls it: see Text focus below).
+controls it: see Text focus below) ·
+`Pen{phase, tool, display, samples}` (a stylus, to hosts that take one: see Pen below).
 
 The receiver only injects input between `Enter` and `Leave`, tracks what it holds down, and
 drops key-ups for keys it never pressed. `Leave` releases everything still held.
@@ -114,8 +115,23 @@ it views and controls the host, the host sends `Control::TextFocus { editing, se
 when its keyboard focus goes into a text field (`editing`; `secure` for a password field),
 leaves text fields, or moves to another text field, and again on `VideoStart` and `Enter`
 so a viewer joining late knows where it is. The viewer may bring up its keyboard while
-`editing`, and put it away when it isn't. `TextFocus` is the last `Control` variant, sent
-only to viewers that set the bit: hosts and viewers that predate it never see one.
+`editing`, and put it away when it isn't. `TextFocus` is sent only to viewers that set the
+bit: hosts and viewers that predate it never see one.
+
+### Pen
+
+A host that can replay a drawing tablet's pen says so with `"pen": true` on the displays of
+its list (macOS only so far). Only such hosts may be sent `Control::Pen { phase, tool,
+display, samples }`, the last `Control` variant: others can't decode it and would drop the
+link. `phase`: 0 hover, 1 down, 2 move, 3 up, 4 away; `tool`: 0 tip, 1 eraser. `samples` (at
+most 256, oldest first; may be empty for up and away) are where the pen was since the last
+message, each `x, y: u16` (fractions of the display x 65535), `pressure: u16` (0 to 65535),
+`tilt_x, tilt_y: i16` (hundredths of a degree from upright, positive with the pen's top to the
+right and towards the bottom of the display) and `rotation: u16` (hundredths of a degree
+clockwise around its own axis). It goes on the reliable stream: a line needs all its points.
+Counts only while controlling; `Leave` or a stall lifts a pen still down. A macOS host posts
+a tablet proximity event as the pen comes and goes, and mouse events with a tablet point's
+fields for each sample.
 
 ### Clipboard
 
@@ -164,11 +180,11 @@ Microphone" driver, which loops it into the "KVM Microphone" input that call app
 
 Each side sends `Control::DisplayList` on connecting, again when its displays change, and
 when it starts being viewed: JSON `[{"id": u32, "name": str, "width": px, "height": px,
-"main": bool, "frame": [x, y, width, height]}, ...]` ordered left to right. `frame` is where
+"main": bool, "frame": [x, y, width, height], "pen": bool}, ...]` ordered left to right. `frame` is where
 the display is on the sender's desktop, in points with a top-left origin (macOS global
 coordinates; X11 root window pixels on Linux). It also says that the sender follows `Confine`
 and reports `EdgeExit`, so the pointer can move across to it; the Windows app doesn't and
-leaves it out. `VideoParams.display` and `PointerAbs.display` pick one by id; 0
+leaves it out. `pen`: see Pen above. `VideoParams.display` and `PointerAbs.display` pick one by id; 0
 means the main display.
 
 With `VideoParams.fit_host` (main display only), the host re-lays out its desktop to the

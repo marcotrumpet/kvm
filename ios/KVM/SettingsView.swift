@@ -14,6 +14,7 @@ struct SettingsView: View {
     @AppStorage("sendMicrophone") private var sendMicrophone = false
     @AppStorage("viewOnly") private var viewOnly = false
     @AppStorage("autoKeyboard") private var autoKeyboard = true
+    @AppStorage("pencilPressure") private var pencilPressure = PencilPressure.medium.rawValue
     @State private var tipsReset = false
     private let lastResolution = Prefs.lastDefaultResolution
 
@@ -69,6 +70,18 @@ struct SettingsView: View {
                         Text("Resolutions as on \(last.computer), the last computer shown. A lower one makes everything bigger and easier to tap. You can also change it while connected, with the aA button.")
                     } else {
                         Text("A lower resolution makes everything on the computer bigger and easier to tap. You can also change it while connected, with the aA button.")
+                    }
+                }
+
+                if UIDevice.current.userInterfaceIdiom == .pad {
+                    Section {
+                        Picker("Pressure for a full stroke", selection: $pencilPressure) {
+                            ForEach(PencilPressure.allCases, id: \.rawValue) { Text($0.title).tag($0.rawValue) }
+                        }
+                    } header: {
+                        Text("Apple Pencil")
+                    } footer: {
+                        Text("On a Mac, Apple Pencil works as a drawing tablet's pen, with pressure and tilt in apps that use them. Double-tap it to switch between pen and eraser. On other computers it clicks and drags.")
                     }
                 }
 

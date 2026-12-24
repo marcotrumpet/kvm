@@ -287,6 +287,15 @@ final class AppModel: ObservableObject {
         if !Prefs.viewOnly { pointer = p }
     }
 
+    /// The computer shown takes Apple Pencil as a drawing tablet's pen.
+    var takesPen: Bool { videoParams != nil && !Prefs.viewOnly && displays.contains { $0.pen == true } }
+
+    /// Apple Pencil on the display shown (samples in fractions of it).
+    func pen(_ phase: PenEvent.Phase, eraser: Bool, _ samples: [PenEvent.Sample]) {
+        core?.sendPen(PenEvent(phase: phase, eraser: eraser, display: selectedDisplay, samples: samples))
+        if !Prefs.viewOnly, let last = samples.last { pointer = CGPoint(x: last.x, y: last.y) }
+    }
+
     private func forgetPointer() {
         pointer = nil
         pointerBounds = nil

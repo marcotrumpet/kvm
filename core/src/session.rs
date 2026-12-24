@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, trace, warn};
 
 use crate::input::{HeldInputs, MotionHistory, MotionReceiver, MotionSender, Release};
-use crate::protocol::{self, Control, Cursor, CursorImage, Datagram, Motion, PROTOCOL_VERSION};
+use crate::protocol::{self, Control, Cursor, CursorImage, Datagram, Motion, PROTOCOL_VERSION, PenSample};
 use crate::video::{self, RateController, VideoParams, VideoSender};
 
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(250);
@@ -108,6 +108,9 @@ pub enum Event {
     /// While viewing with `video::TEXT_FOCUS` and controlling: whether the peer's keyboard
     /// focus is in a text field, and whether it is a password field.
     TextFocus { editing: bool, secure: bool },
+    /// The peer's stylus, while it controls this machine; see [`Control::Pen`]. On
+    /// [`Event::Left`] a pen still down has to be lifted.
+    Pen { phase: u8, tool: u8, display: u32, samples: Vec<PenSample> },
 }
 
 pub(crate) type EventTx = mpsc::UnboundedSender<Event>;
@@ -451,6 +454,20 @@ impl Session {
         }
     }
 
+    /// A stylus on one of the peer's displays, while controlling it; see [`Control::Pen`].
+    /// Only for peers whose display list says they take it.
+    pub fn send_pen(&self, phase: u8, tool: u8, display: u32, samples: &[PenSample]) {
+        if !self.is_controlling() {
+            return;
+        }
+        if samples.is_empty() {
+            self.shared.send(Control::Pen { phase, tool, display, samples: Vec::new() });
+        }
+        for samples in samples.chunks(protocol::MAX_PEN_SAMPLES) {
+            self.shared.send(Control::Pen { phase, tool, display, samples: samples.to_vec() });
+        }
+    }
+
     /// While the peer views our screen and draws our pointer itself: whether positions can
     /// be sent (they need datagrams). If not, keep the pointer in the picture.
     pub fn cursor_supported(&self) -> bool {
@@ -741,6 +758,12 @@ async fn control_loop(shared: Arc<Shared>, mut recv: RecvStream) {
             Control::Gesture { kind, phase, value } => {
                 if shared.rx.lock().unwrap().controlled {
                     let _ = events.send(Event::Gesture { kind, phase, value });
+                }
+            }
+            Control::Pen { phase, tool, display, mut samples } => {
+                if shared.rx.lock().unwrap().controlled {
+                    samples.truncate(protocol::MAX_PEN_SAMPLES);
+                    let _ = events.send(Event::Pen { phase, tool, display, samples });
                 }
             }
             Control::Lock => {

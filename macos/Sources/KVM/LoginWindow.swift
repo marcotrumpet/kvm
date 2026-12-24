@@ -271,6 +271,7 @@ final class LoginWindowHost {
         case .wheel(let dx, let dy): if controlled { injector.wheel(dx: dx, dy: dy) }
         case .consumer(let usage, let down): if controlled { injector.consumer(usage: usage, down: down) }
         case .text(let text): if controlled { injector.type(text) }
+        case .pen(let p): if controlled { injector.pen(p) }
         case .pointerAbs(let x, let y, let display): if controlled { injector.warp(x: x, y: y, display: display) }
         case .confine(let display, let edges): if controlled { injector.confine(display: display, edges: edges) }
         case .videoRequested(var params):

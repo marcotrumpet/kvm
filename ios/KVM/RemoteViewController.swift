@@ -93,6 +93,15 @@ final class RemoteViewController: UIViewController {
     /// A pinch or rotation happened during this two-finger touch: no scroll momentum after.
     private var transformed = false
     private var together: [UIGestureRecognizer] = []
+    /// The fingers' gestures, held off while Apple Pencil draws (the palm rests on the screen).
+    private var fingers: [UIGestureRecognizer] = []
+    /// Apple Pencil, while near: whether it draws as a pen or, on computers that don't take
+    /// one, clicks like a finger in touch mode.
+    private var pencil: (asPen: Bool, down: Bool)?
+    /// Double-tapping Apple Pencil switched it to the eraser.
+    private var erasing = false
+    private var pencilAway: DispatchWorkItem?
+    private var palmLifted: DispatchWorkItem?
     /// The picture zoomed in on this device: scale and offset (view points) from centered.
     private var zoom: CGFloat = 1
     private var zoomOffset = CGPoint.zero
@@ -1101,6 +1110,7 @@ final class RemoteViewController: UIViewController {
         // The iPad's own pointer, when it isn't locked to the app.
         let pointer = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(pointerHover(_:)))
+        hover.allowedTouchTypes = pointer // Apple Pencil's is apart
         let pointerDrag = UIPanGestureRecognizer(target: self, action: #selector(pointerDrag(_:)))
         pointerDrag.maximumNumberOfTouches = 1
         let pointerClick = UITapGestureRecognizer(target: self, action: #selector(pointerClick(_:)))
@@ -1126,10 +1136,115 @@ final class RemoteViewController: UIViewController {
         swipe.allowedTouchTypes = direct
         together = [scroll, pointerScroll, pinch, rotation]
         for g in together { g.delegate = self }
+        // Not Apple Pencil's touch together with a finger's.
+        let indirect = [NSNumber(value: UITouch.TouchType.indirect.rawValue)]
+        pinch.allowedTouchTypes = direct + pointer + indirect
+        rotation.allowedTouchTypes = direct + pointer + indirect
         for g in [pinch, rotation, swipe] as [UIGestureRecognizer] {
             videoView.addGestureRecognizer(g)
         }
+        fingers = [move, scroll, tap, twoFingerTap, hold, pinch, rotation, swipe]
+
+        let pencil = PencilRecognizer(target: nil, action: nil)
+        pencil.onTouches = { [weak self] in self?.pencilTouched($0, $1) }
+        videoView.addGestureRecognizer(pencil)
+        let pencilHover = UIHoverGestureRecognizer(target: self, action: #selector(pencilHover(_:)))
+        pencilHover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        videoView.addGestureRecognizer(pencilHover)
+        let taps = UIPencilInteraction()
+        taps.delegate = self
+        videoView.addInteraction(taps)
         videoView.addInteraction(UIPointerInteraction(delegate: self))
+    }
+
+    // MARK: Apple Pencil
+
+    /// Always right where it touches, in trackpad mode too.
+    private func pencilTouched(_ phase: PenEvent.Phase, _ touches: [UITouch]) {
+        if phase == .down {
+            guard screenOn, videoView.videoSize != .zero else { return } // nothing to point at
+            stopMomentum()
+            holdOffFingers()
+            showTip(.pencil)
+            pencilAway?.cancel()
+            pencil = (model.takesPen, true)
+            dragModifiers = keyboard.takeStickyModifiers() // the key bar's ⇧ for a straight line
+            for m in dragModifiers { core?.sendKey(hid: m, down: true) }
+        }
+        guard let pencil, pencil.down else { return }
+        if phase == .up { self.pencil?.down = false }
+        if pencil.asPen {
+            let samples = touches.compactMap { t -> PenEvent.Sample? in
+                guard let p = fraction(at: t.preciseLocation(in: videoView)) else { return nil }
+                let roll = if #available(iOS 17.5, *) { t.rollAngle } else { CGFloat(0) }
+                return PenEvent.Sample(point: p, pressure: Prefs.pencilPressure.pressure(t.force / max(t.maximumPossibleForce, 1)),
+                                       altitude: t.altitudeAngle, azimuth: t.azimuthAngle(in: videoView), roll: roll)
+            }
+            sendPen(phase, samples)
+        } else {
+            if let t = touches.last { point(at: t.preciseLocation(in: videoView)) }
+            if phase != .move { core?.sendButton(0, down: phase == .down) }
+        }
+        if phase == .up {
+            releaseDragModifiers()
+            letFingersBack()
+            leavePencil(after: 1)
+        }
+    }
+
+    /// iPads that see Apple Pencil before it touches: the pointer shows where it will.
+    @objc private func pencilHover(_ g: UIHoverGestureRecognizer) {
+        guard pencil?.down != true else { return }
+        switch g.state {
+        case .began, .changed:
+            pencilAway?.cancel()
+            let at = g.location(in: videoView)
+            guard model.takesPen else {
+                point(at: at)
+                return
+            }
+            guard let p = fraction(at: at) else { return }
+            pencil = (true, false)
+            let roll = if #available(iOS 17.5, *) { g.rollAngle } else { CGFloat(0) }
+            sendPen(.hover, [PenEvent.Sample(point: p, pressure: 0, altitude: g.altitudeAngle, azimuth: g.azimuthAngle(in: videoView), roll: roll)])
+        default:
+            leavePencil(after: 0.1) // it also ends when the pencil touches
+        }
+    }
+
+    private func sendPen(_ phase: PenEvent.Phase, _ samples: [PenEvent.Sample]) {
+        model.pen(phase, eraser: erasing, samples)
+        guard let last = samples.last else { return }
+        cursor.controlling = controlling
+        cursor.jump(to: CGPoint(x: last.x, y: last.y))
+        videoView.cursor = cursor
+    }
+
+    /// The pen leaves the computer's tablet, unless it comes back within `delay`: other
+    /// iPads can't tell it is near, only that it hasn't touched for a while.
+    private func leavePencil(after delay: TimeInterval) {
+        pencilAway?.cancel()
+        let away = DispatchWorkItem { [weak self] in
+            guard let self, let pencil, !pencil.down else { return }
+            self.pencil = nil
+            if pencil.asPen { model.pen(.away, eraser: erasing, []) }
+        }
+        pencilAway = away
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: away)
+    }
+
+    /// The palm resting on the screen while drawing isn't a gesture; one under way ends.
+    private func holdOffFingers() {
+        palmLifted?.cancel()
+        for g in fingers { g.isEnabled = false }
+    }
+
+    /// A moment after the pencil lifts, so the palm doesn't click between two lines.
+    private func letFingersBack() {
+        palmLifted?.cancel()
+        let back = DispatchWorkItem { [weak self] in self?.fingers.forEach { $0.isEnabled = true } }
+        palmLifted = back
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: back)
     }
 
     /// iPadOS locked the pointer to the app: a mouse or trackpad goes through GCMouse.
@@ -1627,6 +1742,15 @@ extension RemoteViewController: UIGestureRecognizerDelegate {
     }
 }
 
+extension RemoteViewController: UIPencilInteractionDelegate {
+    /// Double tap: pen or eraser, unless double taps are off in the iPad's Settings.
+    func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+        guard UIPencilInteraction.preferredTapAction != .ignore, model.takesPen, pencil?.down != true else { return }
+        erasing.toggle()
+        showHint(erasing ? "Apple Pencil: eraser" : "Apple Pencil: pen")
+    }
+}
+
 extension RemoteViewController: UIPointerInteractionDelegate {
     /// Over the picture, the computer's own cursor (in the stream) is the pointer.
     func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
@@ -1682,12 +1806,13 @@ private extension UIStackView {
 /// as it becomes relevant, and what each button of the bar does. All of them from the Tips
 /// menu any time.
 enum Tip: String, CaseIterable {
-    case trackpad, touch, screen, keyboard, bar
+    case trackpad, touch, screen, keyboard, pencil, bar
     case typing, mode, showScreen, viewOnly, fit, resolution, sound, microphone, displays, clipboard, password, spaces
 
     /// The Tips menu's two parts; the buttons in the bar's order.
-    static let basics: [Tip] = [.trackpad, .touch, .screen, .keyboard, .bar]
-    static let buttons = allCases.filter { !basics.contains($0) }
+    static let basics: [Tip] = [.trackpad, .touch, .screen, .keyboard]
+        + (UIDevice.current.userInterfaceIdiom == .pad ? [.pencil] : []) + [.bar]
+    static let buttons = allCases.filter { $0 != .pencil && !basics.contains($0) }
 
     var title: String {
         switch self {
@@ -1695,6 +1820,7 @@ enum Tip: String, CaseIterable {
         case .touch: "Touch mode"
         case .screen: "Zoom and gestures"
         case .keyboard: "Shortcuts"
+        case .pencil: "Apple Pencil"
         case .bar: "This bar"
         case .typing: "Keyboard"
         case .mode: "Trackpad or touch"
@@ -1718,6 +1844,7 @@ enum Tip: String, CaseIterable {
         case .touch, .mode: "hand.point.up.left"
         case .screen: "arrow.up.left.and.arrow.down.right"
         case .keyboard: "command"
+        case .pencil: "applepencil"
         case .bar: "ellipsis.rectangle"
         case .typing: "keyboard"
         case .showScreen: "display"
@@ -1745,6 +1872,8 @@ enum Tip: String, CaseIterable {
             "Pinch to zoom in on the picture; zoomed in, drag with two fingers to look around. Swipe three fingers up for Mission Control, down for App Exposé, sideways to switch Spaces, or use the buttons in the bar."
         case .keyboard:
             "The bar above the keys has esc, tab and arrows. On a small screen the arrows are one key: drag it the way you want to go, and hold to keep going. Tap ⌘ for copy, paste and more, or ⌘ then any key. ⌘ ⌥ ⌃ ⇧ also work with a tap or a drag on the picture."
+        case .pencil:
+            "On a Mac it draws like a graphics tablet's pen, with pressure and tilt in apps that use them, right where it touches. Double-tap the pencil for the eraser and back. Your palm can rest on the screen. How hard to press is in Settings, in the list of computers."
         case .bar:
             "Drag the bar to move it out of the way, and tap its arrow to fold it. If some buttons don't fit, swipe across them. The ✕ disconnects. What each button does is in the Tips menu, the light bulb."
         case .typing:
@@ -1799,6 +1928,11 @@ enum Prefs {
     static var autoKeyboard: Bool {
         get { defaults.object(forKey: "autoKeyboard") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "autoKeyboard") }
+    }
+
+    static var pencilPressure: PencilPressure {
+        get { (defaults.object(forKey: "pencilPressure") as? Int).flatMap(PencilPressure.init) ?? .medium }
+        set { defaults.set(newValue.rawValue, forKey: "pencilPressure") }
     }
 
     static var screenOn: Bool {

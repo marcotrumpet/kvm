@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+use kvm_core::protocol::{PEN_AWAY, PEN_DOWN, PEN_ERASER, PEN_MOVE, PenSample};
 use kvm_core::{Event, Node};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -52,6 +53,25 @@ async fn remote_control_connects_and_types() {
     next(&mut computer_events, |e| *e == Event::Entered).await;
     phone_link.send_text("ciao è".into());
     assert_eq!(next(&mut computer_events, |e| matches!(e, Event::Text(_))).await, Event::Text("ciao è".into()));
+
+    // A stylus arrives with all of its samples, in order.
+    let samples: Vec<_> = (0..300u16)
+        .map(|i| PenSample { x: i, y: 2 * i, pressure: 100 * i, tilt_x: -4500, tilt_y: 3000, rotation: 0 })
+        .collect();
+    phone_link.send_pen(PEN_DOWN, PEN_ERASER, 7, &samples[..1]);
+    phone_link.send_pen(PEN_MOVE, PEN_ERASER, 7, &samples[1..]);
+    phone_link.send_pen(PEN_AWAY, PEN_ERASER, 7, &[]);
+    let (mut got, mut phases) = (Vec::new(), Vec::new());
+    while phases.last() != Some(&PEN_AWAY) {
+        let Event::Pen { phase, tool, display, samples } = next(&mut computer_events, |e| matches!(e, Event::Pen { .. })).await else {
+            unreachable!()
+        };
+        assert_eq!((tool, display), (PEN_ERASER, 7));
+        phases.push(phase);
+        got.extend(samples);
+    }
+    assert_eq!(phases, [PEN_DOWN, PEN_MOVE, PEN_MOVE, PEN_AWAY]);
+    assert_eq!(got, samples);
 
     // It shares its clipboard, but doesn't lock the computer or send it files.
     let downloads = std::env::temp_dir().join(format!("kvm-test-downloads-{}", std::process::id()));

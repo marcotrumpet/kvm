@@ -55,6 +55,9 @@ enum {
                               // display_width << 32 | shape (the display shown, in points)
     KVM_EV_TEXT_FOCUS = 48,   // viewing with codecs bit 2 and controlling: flag = the peer's keyboard
                               // focus is in a text field, a = 1 if it is a password field
+    KVM_EV_PEN = 49,          // controlled: a stylus, a = display << 16 | tool << 8 | phase (see
+                              // kvm_send_pen), data/data_len = its KvmPenSamples, oldest first
+                              // (not aligned: copy them out)
     // File transfers; `id` is the transfer id (decimal). For receive events, flag = the
     // files were copied on the peer (cached for pasting in <clipboard dir>/<id>/).
     KVM_EV_FILE_SEND_PROGRESS = 31,    // a = bytes sent, b = total
@@ -73,6 +76,15 @@ enum {
     KVM_EV_PAIR_CODE = 24,    // while kvm_pair_request waits: a = the 6-digit code the other
                               // machine shows with the request
 };
+
+// Where a stylus is and how it is held.
+typedef struct {
+    uint16_t x, y;     // 0..65535 of the display
+    uint16_t pressure; // 0 (not touching) .. 65535
+    int16_t tilt_x;    // hundredths of a degree from upright, positive with its top to the right
+    int16_t tilt_y;    // and towards the bottom of the display
+    uint16_t rotation; // hundredths of a degree clockwise around its own axis
+} KvmPenSample;
 
 typedef struct {
     uint32_t kind;
@@ -129,6 +141,10 @@ void kvm_send_text(const KvmNode *node, const char *text); // UTF-8, typed whate
 // Pinch or rotation: kind 0 magnify, 1 rotate; phase 1 began, 2 changed, 4 ended;
 // value = magnification change x 10000, or degrees counterclockwise x 100.
 void kvm_send_gesture(const KvmNode *node, uint8_t kind, uint8_t phase, int32_t value);
+// A stylus on one of the peer's displays (0: main), for peers whose display list has "pen".
+// phase 0 hover, 1 down, 2 move, 3 up, 4 away (samples may be empty); tool 0 tip, 1 eraser.
+void kvm_send_pen(const KvmNode *node, uint8_t phase, uint8_t tool, uint32_t display,
+                  const KvmPenSample *samples, size_t count); // copies samples
 
 // Screen viewing.
 // prefer: 0 balanced, 1 keep resolution (drop frame rate first), 2 keep frame rate.

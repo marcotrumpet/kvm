@@ -609,6 +609,11 @@ impl Link {
         self.with(|s| s.send_gesture(kind, phase, value))
     }
 
+    /// See [`Session::send_pen`].
+    pub fn send_pen(&self, phase: u8, tool: u8, display: u32, samples: &[crate::protocol::PenSample]) {
+        self.with(|s| s.send_pen(phase, tool, display, samples))
+    }
+
     pub fn request_video(&self, params: crate::video::VideoParams) {
         self.with(|s| s.request_video(params))
     }

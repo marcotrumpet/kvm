@@ -111,6 +111,14 @@ displays, pushing the pointer past the left or right edge of the one shown switc
 next. An iPad trackpad or mouse moves the Mac's pointer directly (raw deltas when iPadOS
 locks the pointer to the app, otherwise the iPad pointer points at the picture).
 
+Apple Pencil on the Mac's screen is a drawing tablet's pen: apps get its pressure and tilt (and
+its rotation, from an Apple Pencil Pro), all the points it reads between two frames, and the
+pointer before it touches on iPads that sense that. It draws right where it touches, in
+trackpad mode too, and the palm can rest on the screen. Double-tapping it switches between pen
+and eraser (unless double taps are off in the iPad's Settings); how hard to press for a full
+stroke is in the app's Settings; ⇧ on the key bar holds for the next line. On Windows and Linux,
+and on Macs with an older KVM, it clicks and drags. Not tried with a real Apple Pencil yet.
+
 ## Windows and Linux
 
 > **Little tested on real machines.** The Windows app has never been run by a person: it

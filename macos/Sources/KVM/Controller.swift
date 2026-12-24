@@ -616,6 +616,8 @@ final class PeerLink {
             if controller.isControlled(by: self) { injector.consumer(usage: usage, down: down) }
         case .text(let text):
             if controller.isControlled(by: self) { injector.type(text) }
+        case .pen(let p):
+            if controller.isControlled(by: self) { injector.pen(p) }
         case .gesture(let g):
             if controller.isControlled(by: self) { injector.gesture(g) }
         case .entered:

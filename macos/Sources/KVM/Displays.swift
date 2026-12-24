@@ -19,7 +19,7 @@ enum Displays {
                                    width: mode?.pixelWidth ?? Int(screen.frame.width),
                                    height: mode?.pixelHeight ?? Int(screen.frame.height),
                                    main: id == resolve(0),
-                                   frame: [b.minX, b.minY, b.width, b.height])
+                                   frame: [b.minX, b.minY, b.width, b.height], pen: true)
             }
     }
 

@@ -12,6 +12,8 @@ final class Injector {
     private var buttons: Set<Int> = []
     private var keys: Set<UInt16> = []
     private var modifiers: Set<UInt16> = []
+    /// The peer's stylus, while near: which end of it, whether it touches, and where it was.
+    private var pen: (eraser: Bool, down: Bool, last: PenEvent.Sample)?
     private var lastClick: (button: Int, time: TimeInterval, at: CGPoint, count: Int64)?
     /// When control came from the peer's screen viewer: the display the pointer is kept on
     /// (as the peer named it, resolved on each move since displays come and go and resize;
@@ -48,6 +50,7 @@ final class Injector {
     func end() {
         confined = nil
         exitEdges = 0
+        penAway()
         for vk in keys { postKey(vk: vk, down: false) }
         keys.removeAll()
         modifiers.removeAll()
@@ -92,6 +95,56 @@ final class Injector {
         )
         guard let e = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: position, mouseButton: .left) else { return }
         post(e)
+    }
+
+    /// Replays a stylus as a drawing tablet's pen, on one of this Mac's displays.
+    func pen(_ p: PenEvent) {
+        if p.phase == .away {
+            penAway()
+            return
+        }
+        if let pen, pen.eraser != p.eraser { penAway() } // the other end: apps see another pen
+        let bounds = CGDisplayBounds(Displays.resolve(p.display))
+        for (i, s) in p.samples.enumerated() {
+            let to = CGPoint(x: bounds.minX + s.x * (bounds.width - 1), y: bounds.minY + s.y * (bounds.height - 1))
+            if pen == nil {
+                if let e = TabletPen.proximity(entering: true, eraser: p.eraser, at: to, source: source) { post(e) }
+                pen = (p.eraser, false, s)
+            }
+            let delta = CGVector(dx: to.x - position.x, dy: to.y - position.y)
+            position = to
+            pen?.last = s
+            let down = pen?.down == true
+            switch p.phase {
+            case .down where !down: penPoint(.down, s, delta)
+            case .up where down && i == p.samples.count - 1: penPoint(.up, s, delta)
+            default: penPoint(down ? .drag : .hover, s, delta)
+            }
+        }
+        if p.phase == .up { penUp() } // came without a place: where it was
+    }
+
+    private func penPoint(_ action: TabletPen.Action, _ s: PenEvent.Sample, _ delta: CGVector) {
+        if action == .down {
+            pen?.down = true
+            buttons.insert(0)
+        } else if action == .up {
+            pen?.down = false
+            buttons.remove(0)
+        }
+        let clicks = action == .down || action == .up ? clickCount(button: 0, down: action == .down) : lastClick?.count ?? 1
+        if let e = TabletPen.point(action, s, at: position, delta: delta, clicks: clicks, source: source) { post(e) }
+    }
+
+    private func penUp() {
+        if let pen, pen.down { penPoint(.up, pen.last, .zero) }
+    }
+
+    private func penAway() {
+        penUp()
+        guard let was = pen else { return }
+        pen = nil
+        if let e = TabletPen.proximity(entering: false, eraser: was.eraser, at: position, source: source) { post(e) }
     }
 
     func scroll(dx: Int64, dy: Int64) {

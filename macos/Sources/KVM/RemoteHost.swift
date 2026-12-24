@@ -153,6 +153,8 @@ final class RemoteHost {
             if isControlled() { injector.type(text) }
         case .gesture(let g):
             if isControlled() { injector.gesture(g) }
+        case .pen(let p):
+            if isControlled() { injector.pen(p) }
         case .pointerAbs(let x, let y, let display):
             if isControlled() { injector.warp(x: x, y: y, display: display) }
         case .confine(let display, let edges):

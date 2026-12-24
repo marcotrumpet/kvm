@@ -53,6 +53,57 @@ enum CoreEvent {
     /// While viewing with `VideoParams.textFocus` and controlling: whether the peer's
     /// keyboard focus is in a text field, and whether that is a password field.
     case textFocus(editing: Bool, secure: Bool)
+    /// The peer's stylus, while it controls this machine.
+    case pen(PenEvent)
+}
+
+/// A stylus (Apple Pencil) on one of the controlled side's displays, which replays it as a
+/// drawing tablet's pen.
+struct PenEvent: Equatable {
+    enum Phase: UInt8 {
+        /// Near the surface without touching it.
+        case hover = 0, down, move, up
+        /// Out of reach.
+        case away
+    }
+
+    /// Where the stylus is and how it is held.
+    struct Sample: Equatable {
+        /// Fractions (0...1) of the display.
+        var x: Double
+        var y: Double
+        /// 0 (not touching) to 1.
+        var pressure: Double
+        /// Degrees from upright (-90...90): positive with its top to the right, and towards
+        /// the bottom of the display.
+        var tiltX: Double
+        var tiltY: Double
+        /// Degrees clockwise around its own axis.
+        var rotation: Double = 0
+    }
+
+    var phase: Phase
+    var eraser: Bool
+    /// One of the display list's ids; 0 is the main one.
+    var display: UInt32
+    /// Since the last event, oldest first.
+    var samples: [Sample]
+}
+
+extension PenEvent.Sample {
+    fileprivate init(_ s: KvmPenSample) {
+        self.init(x: Double(s.x) / 65535, y: Double(s.y) / 65535, pressure: Double(s.pressure) / 65535,
+                  tiltX: Double(s.tilt_x) / 100, tiltY: Double(s.tilt_y) / 100, rotation: Double(s.rotation) / 100)
+    }
+
+    fileprivate var raw: KvmPenSample {
+        func whole(_ v: Double) -> Int { v.isFinite ? Int(v.rounded()) : 0 }
+        func fraction(_ v: Double) -> UInt16 { UInt16(clamping: whole(v * 65535)) }
+        func tilt(_ v: Double) -> Int16 { Int16(min(max(whole(v * 100), -9000), 9000)) }
+        let turned = rotation.truncatingRemainder(dividingBy: 360)
+        return KvmPenSample(x: fraction(x), y: fraction(y), pressure: fraction(pressure), tilt_x: tilt(tiltX), tilt_y: tilt(tiltY),
+                            rotation: UInt16(clamping: whole((turned < 0 ? turned + 360 : turned) * 100)))
+    }
 }
 
 /// Machine-level events: discovery on this network and pairing. Background thread.
@@ -208,6 +259,9 @@ struct DisplayInfo: Codable, Equatable {
     /// Where it is on the peer's desktop, in points, top-left origin: x, y, width, height.
     /// Missing from peers that don't say (Windows and Linux so far).
     var frame: [Double]? = nil
+    /// Its computer takes a stylus as a drawing tablet's pen (`PenEvent`). Missing from those
+    /// that don't, which mustn't be sent one.
+    var pen: Bool? = nil
 
     var bounds: CGRect? {
         guard let f = frame, f.count == 4 else { return nil }
@@ -385,6 +439,12 @@ final class Core {
     func sendGesture(_ g: Gesture) {
         let scale = g.kind == .magnify ? 10_000.0 : 100.0
         kvm_send_gesture(node, g.kind.rawValue, g.phase.rawValue, Int32(clamping: Int((g.value * scale).rounded())))
+    }
+
+    /// While controlling a peer whose displays say `pen`.
+    func sendPen(_ p: PenEvent) {
+        let samples = p.samples.map(\.raw)
+        kvm_send_pen(node, p.phase.rawValue, p.eraser ? 1 : 0, p.display, samples, samples.count)
     }
 
     func requestVideo(_ p: VideoParams) {
@@ -581,6 +641,15 @@ private extension CoreEvent {
         case KVM_EV_TAKEN_BACK: self = .takenBack
         case KVM_EV_MICROPHONE: self = .microphone(e.data.map { Data(bytes: $0, count: e.data_len) } ?? Data())
         case KVM_EV_TEXT_FOCUS: self = .textFocus(editing: e.flag, secure: e.a & 1 == 1)
+        case KVM_EV_PEN:
+            let size = MemoryLayout<KvmPenSample>.size
+            let samples = e.data.map { data in
+                (0..<e.data_len / size).map {
+                    PenEvent.Sample(UnsafeRawPointer(data).loadUnaligned(fromByteOffset: $0 * size, as: KvmPenSample.self))
+                }
+            } ?? []
+            self = .pen(PenEvent(phase: PenEvent.Phase(rawValue: UInt8(truncatingIfNeeded: e.a)) ?? .away,
+                                 eraser: (e.a >> 8) & 0xFF == 1, display: UInt32(truncatingIfNeeded: e.a >> 16), samples: samples))
         case KVM_EV_CURSOR:
             self = .cursor(RemoteCursorPosition(
                 x: Double(UInt16(truncatingIfNeeded: e.a)) / 65535, y: Double(UInt16(truncatingIfNeeded: e.a >> 16)) / 65535,

@@ -44,6 +44,7 @@ pub const KVM_EV_MICROPHONE: u32 = 45;
 pub const KVM_EV_CURSOR: u32 = 46;
 pub const KVM_EV_CURSOR_IMAGE: u32 = 47;
 pub const KVM_EV_TEXT_FOCUS: u32 = 48;
+pub const KVM_EV_PEN: u32 = 49;
 pub const KVM_EV_FILE_SEND_PROGRESS: u32 = 31;
 pub const KVM_EV_FILE_SEND_DONE: u32 = 32;
 pub const KVM_EV_FILE_RECEIVE_PROGRESS: u32 = 33;
@@ -286,6 +287,7 @@ fn dispatch(event: &Event, callback: KvmEventCallback, ctx: *mut c_void) {
     let mut text = None;
     let mut data: &[u8] = &[];
     let mut id = None;
+    let pen: Vec<u8>;
     let (kind, a, b, flag) = match event {
         Event::Connected { name, peer } => {
             text = CString::new(name.as_str()).ok();
@@ -386,6 +388,16 @@ fn dispatch(event: &Event, callback: KvmEventCallback, ctx: *mut c_void) {
         }
         Event::TakenBack => (KVM_EV_TAKEN_BACK, 0, 0, false),
         Event::TextFocus { editing, secure } => (KVM_EV_TEXT_FOCUS, *secure as i64, 0, *editing),
+        Event::Pen { phase, tool, display, samples } => {
+            // As KvmPenSample lies in memory: six 16-bit fields, no padding.
+            pen = samples
+                .iter()
+                .flat_map(|s| [s.x, s.y, s.pressure, s.tilt_x as u16, s.tilt_y as u16, s.rotation])
+                .flat_map(u16::to_ne_bytes)
+                .collect();
+            data = &pen;
+            (KVM_EV_PEN, ((*display as i64) << 16) | ((*tool as i64) << 8) | *phase as i64, 0, false)
+        }
         Event::Microphone(payload) => {
             data = payload;
             (KVM_EV_MICROPHONE, 0, 0, false)
@@ -721,6 +733,47 @@ pub unsafe extern "C" fn kvm_send_text(node: *const KvmNode, text: *const c_char
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kvm_send_gesture(node: *const KvmNode, kind: u8, phase: u8, value: i32) {
     with_link(node, |l| l.send_gesture(kind, phase, value))
+}
+
+/// `protocol::PenSample` for C.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KvmPenSample {
+    x: u16,
+    y: u16,
+    pressure: u16,
+    tilt_x: i16,
+    tilt_y: i16,
+    rotation: u16,
+}
+
+/// While controlling: a stylus on one of the peer's displays (phase 0 hover, 1 down, 2 move,
+/// 3 up, 4 away; tool 0 tip, 1 eraser). Only for peers whose display list has "pen".
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kvm_send_pen(
+    node: *const KvmNode,
+    phase: u8,
+    tool: u8,
+    display: u32,
+    samples: *const KvmPenSample,
+    count: usize,
+) {
+    let samples: Vec<_> = if samples.is_null() || count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(samples, count) }
+            .iter()
+            .map(|s| kvm_core::protocol::PenSample {
+                x: s.x,
+                y: s.y,
+                pressure: s.pressure,
+                tilt_x: s.tilt_x,
+                tilt_y: s.tilt_y,
+                rotation: s.rotation,
+            })
+            .collect()
+    };
+    with_link(node, |l| l.send_pen(phase, tool, display, &samples))
 }
 
 /// While the peer views our screen with audio: one encoded packet. Copies `data`.

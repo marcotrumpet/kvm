@@ -233,7 +233,7 @@
 					"@executable_path/Frameworks",
 				);
 				LIBRARY_SEARCH_PATHS = "$(PROJECT_DIR)/../target/ios/$(PLATFORM_NAME)";
-				MARKETING_VERSION = 0.18.0;
+				MARKETING_VERSION = 0.20.0;
 				OTHER_LDFLAGS = (
 					"-lkvm_ffi",
 					"-framework",
@@ -279,7 +279,7 @@
 					"@executable_path/Frameworks",
 				);
 				LIBRARY_SEARCH_PATHS = "$(PROJECT_DIR)/../target/ios/$(PLATFORM_NAME)";
-				MARKETING_VERSION = 0.18.0;
+				MARKETING_VERSION = 0.20.0;
 				OTHER_LDFLAGS = (
 					"-lkvm_ffi",
 					"-framework",

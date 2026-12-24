@@ -140,7 +140,44 @@ pub enum Control {
     /// field is for a password (`secure`). Sent when it changes, and again when viewing
     /// starts or control is taken. Never sent to other peers, which couldn't decode it.
     TextFocus { editing: bool, secure: bool },
+    /// A stylus (Apple Pencil) on one of the receiver's displays (0: main), for it to
+    /// replay as a drawing tablet's pen: `phase` is a `PEN_*` phase, `tool` `PEN_TIP` or
+    /// `PEN_ERASER`, `samples` where it was since the last message, oldest first (a tablet
+    /// reads its pen more often than its screen draws). Reliable, unlike `Motion`: a line
+    /// needs all of its points. Sent only to hosts whose display list says they take it
+    /// (see docs): others couldn't decode it.
+    Pen { phase: u8, tool: u8, display: u32, samples: Vec<PenSample> },
 }
+
+/// Where a stylus is and how it is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PenSample {
+    /// Fractions of the display, scaled to 0..=65535.
+    pub x: u16,
+    pub y: u16,
+    /// 0 (not touching) to 65535 (as hard as it can tell).
+    pub pressure: u16,
+    /// How far it leans from upright, in hundredths of a degree (-9000..=9000): positive with
+    /// its top to the right (`tilt_x`) and towards the bottom of the display (`tilt_y`).
+    pub tilt_x: i16,
+    pub tilt_y: i16,
+    /// Turned around its own axis, in hundredths of a degree clockwise (0 if it can't tell).
+    pub rotation: u16,
+}
+
+/// Near the surface without touching it.
+pub const PEN_HOVER: u8 = 0;
+pub const PEN_DOWN: u8 = 1;
+pub const PEN_MOVE: u8 = 2;
+pub const PEN_UP: u8 = 3;
+/// Out of reach (its samples don't matter).
+pub const PEN_AWAY: u8 = 4;
+
+pub const PEN_TIP: u8 = 0;
+pub const PEN_ERASER: u8 = 1;
+
+/// Most samples taken from one `Control::Pen`.
+pub const MAX_PEN_SAMPLES: usize = 256;
 
 pub const GESTURE_MAGNIFY: u8 = 0;
 pub const GESTURE_ROTATE: u8 = 1;
@@ -267,13 +304,20 @@ mod tests {
     }
 
     #[test]
-    fn text_focus_is_last_so_earlier_controls_keep_their_encoding() {
+    fn later_controls_come_last_so_earlier_ones_keep_their_encoding() {
         assert_eq!(postcard::to_stdvec(&Control::Hello { version: 1, name: String::new() }).unwrap()[0], 0);
         assert_eq!(postcard::to_stdvec(&Control::TakeBack).unwrap(), [21]);
         let focus = Control::TextFocus { editing: true, secure: false };
         let bytes = postcard::to_stdvec(&focus).unwrap();
         assert_eq!(bytes, [22, 1, 0]);
         assert_eq!(postcard::from_bytes::<Control>(&bytes).unwrap(), focus);
+        let sample = PenSample { x: 1, y: 65535, pressure: 30000, tilt_x: -9000, tilt_y: 4500, rotation: 35999 };
+        let pen = Control::Pen { phase: PEN_MOVE, tool: PEN_ERASER, display: 0, samples: vec![sample; 3] };
+        let bytes = postcard::to_stdvec(&pen).unwrap();
+        assert_eq!(bytes[0], 23);
+        assert_eq!(postcard::from_bytes::<Control>(&bytes).unwrap(), pen);
+        let most = Control::Pen { phase: PEN_MOVE, tool: PEN_TIP, display: u32::MAX, samples: vec![sample; MAX_PEN_SAMPLES] };
+        assert!(encode_frame(&most).len() < MAX_FRAME_LEN);
     }
 
     #[test]
