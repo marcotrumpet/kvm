@@ -761,13 +761,13 @@ final class ScreenHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
             guard status == noErr, let sample else { return }
             self.send(sample)
         }
-        if status != noErr { load.finished() } // the handler isn't called then
+        if status != noErr { load.finished(now: CACurrentMediaTime()) } // the handler isn't called then
     }
 
     /// On `queue`: a frame left encoder `number`.
     private func encoderFinished(_ number: Int) {
         guard number == encoderNumber else { return }
-        load.finished()
+        load.finished(now: CACurrentMediaTime())
         if frameWaiting, let lastFrame { encode(lastFrame, at: lastFrameTime) }
     }
 

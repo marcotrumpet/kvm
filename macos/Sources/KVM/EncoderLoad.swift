@@ -4,6 +4,8 @@ import Foundation
 /// encode a large picture 60 times a second: frames would queue up in it, and the viewer
 /// would see the past. So only a few are let in at a time, and when that keeps costing
 /// frames, the speed measured becomes a budget for the stream's frame rate and size.
+/// The speed is what it does while it has something to do: a screen that changes in bursts
+/// (a stroke being drawn) gives it few frames a second, which says nothing about it.
 /// Not thread safe; times are in seconds, on any steady clock.
 struct EncoderLoad {
     /// Frames in the encoder at once. Two keep it busy; one more only adds delay.
@@ -27,6 +29,10 @@ struct EncoderLoad {
     private var windowStart: Double?
     private var offered = 0
     private var encoded = 0
+    /// Frames that came out in this window, and how long any were inside.
+    private var done = 0
+    private var busy = 0.0
+    private var busySince: Double?
     private var slow = 0
     private var goodSince: Double?
     private var retry = EncoderLoad.firstRetry
@@ -40,18 +46,26 @@ struct EncoderLoad {
 
     mutating func began(now: Double) {
         if now - lastBegan > EncoderLoad.lostAfter { inside = 0 }
+        if inside == 0 { busySince = now }
         inside += 1
         encoded += 1
         lastBegan = now
     }
 
-    mutating func finished() {
-        inside = max(inside - 1, 0)
+    mutating func finished(now: Double) {
+        guard inside > 0 else { return }
+        done += 1
+        inside -= 1
+        if inside == 0, let since = busySince {
+            busy += now - since
+            busySince = nil
+        }
     }
 
     /// A new encoder: what was inside the old one is gone. The budget holds.
     mutating func encoderReplaced() {
         inside = 0
+        busySince = nil
         restartWindow(nil)
         slow = 0
     }
@@ -69,10 +83,14 @@ struct EncoderLoad {
         guard elapsed >= 1 else { return false }
         defer { restartWindow(now) }
 
+        let working = busy + (busySince.map { now - $0 } ?? 0)
+        let speed = done >= 3 && working > 0 ? Double(done) / working * pixels : nil
         let lost = offered - encoded
-        guard lost >= 3, Double(lost) >= Double(offered) * EncoderLoad.slowShare else {
+        // Fast enough for the frames wanted: those lost came all at once.
+        guard lost >= 3, Double(lost) >= Double(offered) * EncoderLoad.slowShare,
+              let speed, speed < Double(fps) * pixels else {
             slow = 0
-            return raiseIfSteady(pixels: pixels, fps: fps, now: now)
+            return raiseIfSteady(pixels: pixels, fps: fps, speed: speed, now: now)
         }
         goodSince = nil
         slow += 1
@@ -84,7 +102,7 @@ struct EncoderLoad {
         } else {
             // Measured while overloaded, which slows the encoder too: from a budget that
             // was fine until now, go down in steps.
-            budget = max(Double(encoded) / elapsed * pixels * 0.95, (budget ?? 0) * 0.85)
+            budget = max(speed * 0.95, (budget ?? 0) * 0.85)
         }
         lastGood = nil
         return true
@@ -100,14 +118,24 @@ struct EncoderLoad {
         windowStart = now
         offered = 0
         encoded = 0
+        done = 0
+        busy = 0
+        if busySince != nil { busySince = now }
     }
 
     /// The encoder may have been busy with something else: after a good while, try more.
-    private mutating func raiseIfSteady(pixels: Double, fps: Int, now: Double) -> Bool {
+    private mutating func raiseIfSteady(pixels: Double, fps: Int, speed: Double?, now: Double) -> Bool {
         guard let budget else { return false }
         guard let since = goodSince else {
             goodSince = now
             return false
+        }
+        // Measured faster than the budget: up to that, even if few frames come.
+        if let speed, speed * 0.9 > budget * 1.15, now - since >= retry * 0.4 {
+            goodSince = now
+            lastGood = budget
+            self.budget = speed * 0.9
+            return true
         }
         // Only a stream that uses its budget shows that the budget is enough.
         guard now - since >= retry, Double(offered) >= Double(fps) * 0.7 else { return false }
