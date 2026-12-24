@@ -39,7 +39,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Control")
                 } footer: {
-                    Text("Trackpad moves the pointer like a laptop's trackpad; direct touch clicks where you tap on the picture. Pointer speed is for trackpad mode and for a mouse or trackpad connected to an iPad. The keyboard comes up when you click a text field on a Mac, and goes away when you click elsewhere; not with a hardware keyboard, or in apps that don't tell macOS where typing goes.")
+                    Text("Trackpad moves the pointer like a laptop's trackpad; direct touch clicks where you tap on the picture. Pointer speed is for trackpad mode and for a mouse or trackpad connected to an iPad. The keyboard comes up when you click a text field on a Mac or a Linux PC, and goes away when you click elsewhere; not with a hardware keyboard, or in Mac apps that don't tell macOS where typing goes.")
                 }
 
                 Section {

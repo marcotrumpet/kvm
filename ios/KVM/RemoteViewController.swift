@@ -609,11 +609,15 @@ final class RemoteViewController: UIViewController {
             ("App Exposé", "rectangle.stack", { [weak self] in self?.appExpose() }),
             ("Next Space", "arrow.right.square", { [weak self] in self?.switchSpace(left: false) }),
         ]
-        let tips = UIMenu(title: "Tips", image: UIImage(systemName: "lightbulb"), children: Tip.allCases.map { tip in
-            UIAction(title: tip.title) { [weak self] _ in self?.showTip(tip, again: true) }
-        })
+        func tipSection(_ title: String, _ tips: [Tip]) -> UIMenu {
+            UIMenu(title: title, options: .displayInline, children: tips.map { tip in
+                UIAction(title: tip.title, image: UIImage(systemName: tip.symbol)) { [weak self] _ in self?.showTip(tip, again: true) }
+            })
+        }
+        let tips = UIMenu(title: "Tips", children: [tipSection("How to use it", Tip.basics), tipSection("What the buttons do", Tip.buttons)])
         let help = button("lightbulb", "Tips") {}
         help.menu = tips
+        help.preferredMenuElementOrder = .fixed // the basics first, wherever the bar is
         help.showsMenuAsPrimaryAction = true
         let macButtons = actions.map { button($0.symbol, $0.title, action: $0.run) } + [help]
 
@@ -1674,20 +1678,58 @@ private extension UIStackView {
     }
 }
 
-/// Per-device preferences.
-/// What a first-time user needs to know, shown once each as it becomes relevant, and from
-/// the Tips menu any time.
+/// What a first-time user needs to know: how to use the computer from here, shown once each
+/// as it becomes relevant, and what each button of the bar does. All of them from the Tips
+/// menu any time.
 enum Tip: String, CaseIterable {
-    case trackpad, touch, screen, displays, keyboard, bar
+    case trackpad, touch, screen, keyboard, bar
+    case typing, mode, showScreen, viewOnly, fit, resolution, sound, microphone, displays, clipboard, password, spaces
+
+    /// The Tips menu's two parts; the buttons in the bar's order.
+    static let basics: [Tip] = [.trackpad, .touch, .screen, .keyboard, .bar]
+    static let buttons = allCases.filter { !basics.contains($0) }
 
     var title: String {
         switch self {
         case .trackpad: "Trackpad mode"
         case .touch: "Touch mode"
         case .screen: "Zoom and gestures"
-        case .displays: "Several displays"
         case .keyboard: "Shortcuts"
-        case .bar: "Controls"
+        case .bar: "This bar"
+        case .typing: "Keyboard"
+        case .mode: "Trackpad or touch"
+        case .showScreen: "Show the screen"
+        case .viewOnly: "View only"
+        case .fit: "Fit or extra screen"
+        case .resolution: "Bigger or smaller"
+        case .sound: "Sound"
+        case .microphone: "Microphone"
+        case .displays: "Several displays"
+        case .clipboard: "Copy and paste"
+        case .password: "Password"
+        case .spaces: "Mission Control and Spaces"
+        }
+    }
+
+    /// As on the button the tip is about.
+    var symbol: String {
+        switch self {
+        case .trackpad: "rectangle.and.hand.point.up.left"
+        case .touch, .mode: "hand.point.up.left"
+        case .screen: "arrow.up.left.and.arrow.down.right"
+        case .keyboard: "command"
+        case .bar: "ellipsis.rectangle"
+        case .typing: "keyboard"
+        case .showScreen: "display"
+        case .viewOnly: "eye"
+        case .fit: "aspectratio"
+        case .resolution: "textformat.size"
+        case .sound: "speaker.wave.2"
+        case .microphone: "mic"
+        case .displays: "rectangle.on.rectangle"
+        case .clipboard: "doc.on.clipboard"
+        case .password: "key"
+        case .spaces: "rectangle.3.group"
         }
     }
 
@@ -1700,17 +1742,40 @@ enum Tip: String, CaseIterable {
         case .screen where UIDevice.current.userInterfaceIdiom == .pad: // iPadOS keeps three fingers
             "Pinch to zoom in on the picture; zoomed in, drag with two fingers to look around. Mission Control, App Exposé and Spaces are buttons in the bar."
         case .screen:
-            "Pinch to zoom in on the picture; zoomed in, drag with two fingers to look around. Swipe three fingers up for Mission Control, down for App Exposé, sideways to switch Spaces, or use the buttons up here."
-        case .displays:
-            "Push the pointer past the left or right edge of the picture to go to the next display, or pick one with the display button."
+            "Pinch to zoom in on the picture; zoomed in, drag with two fingers to look around. Swipe three fingers up for Mission Control, down for App Exposé, sideways to switch Spaces, or use the buttons in the bar."
         case .keyboard:
-            "The bar above the keys has esc, tab and arrows. On a small screen the arrows are one key: drag it the way you want to go, and hold to keep going. Tap ⌘ for copy, paste and more, or ⌘ then any key."
+            "The bar above the keys has esc, tab and arrows. On a small screen the arrows are one key: drag it the way you want to go, and hold to keep going. Tap ⌘ for copy, paste and more, or ⌘ then any key. ⌘ ⌥ ⌃ ⇧ also work with a tap or a drag on the picture."
         case .bar:
-            "Drag this bar to move it out of the way. Its buttons switch between trackpad and touch, show the screen, fit the computer's screen to this one (or add this as an extra screen), turn its sound on or off and send your clipboard. You can find these tips again under Tips."
+            "Drag the bar to move it out of the way, and tap its arrow to fold it. If some buttons don't fit, swipe across them. The ✕ disconnects. What each button does is in the Tips menu, the light bulb."
+        case .typing:
+            "Shows or hides the keyboard; what you type goes where the computer's cursor is. It also comes up by itself when you click a text field: turn that off in Settings, in the list of computers."
+        case .mode:
+            "Switches between trackpad mode, where your finger moves the pointer, and touch mode, where you tap right on what you want to click."
+        case .showScreen:
+            "Turns the computer's picture on or off. With it off, the whole screen here is a trackpad, handy when you can see the computer's own display."
+        case .viewOnly:
+            "Just watch: with the eye filled in, touches and keys don't reach the computer. Tap it again to take control."
+        case .fit:
+            "Keep the computer's resolution, give its desktop the shape of this screen, or add this screen to it as an extra one and drag windows onto it. Its displays go back as they were when you leave."
+        case .resolution:
+            "Pick a lower resolution to make everything on the computer bigger and easier to tap, or a higher one for more space."
+        case .sound:
+            "Plays the computer's sound here, or turns it off."
+        case .microphone:
+            "Sends this device's microphone to the computer, for calls: pick \"KVM Microphone\" in the app there. A Mac needs the driver from KVM Settings > Microphone first."
+        case .displays:
+            "With more than one display, this button picks which one to show. Or push the pointer past the left or right edge of the picture to go to the next."
+        case .clipboard:
+            "Copy text or a picture here, tap this button, then paste on the computer. What you copy on the computer comes here by itself."
+        case .password:
+            "Types the computer's password and Return, after Face ID or Touch ID. The first tap saves it. Tap it only when the computer shows its password field. Touch and hold for your password manager, or to change or forget the password."
+        case .spaces:
+            "These four buttons go to the Space on the left, show every window (Mission Control), show the current app's windows (App Exposé), and go to the Space on the right."
         }
     }
 }
 
+/// Per-device preferences.
 enum Prefs {
     private static let defaults = UserDefaults.standard
 
@@ -1730,7 +1795,7 @@ enum Prefs {
     }
 
     /// Bring up the on-screen keyboard when a text field on the computer takes the focus,
-    /// and put it away when the focus leaves (Macs with KVM 0.26 or later).
+    /// and put it away when the focus leaves (Macs with KVM 0.26 or later, Linux from 0.27.2).
     static var autoKeyboard: Bool {
         get { defaults.object(forKey: "autoKeyboard") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "autoKeyboard") }
