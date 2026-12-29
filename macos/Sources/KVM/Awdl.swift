@@ -19,6 +19,10 @@ final class Awdl {
     /// An update of the helper waiting for the admin password. Main thread.
     private var refreshPrompt: Admin.Prompt?
     private(set) var requested = false
+    private var connected = false
+    /// AirDrop is allowed until then although the computers are connected. Main thread.
+    private(set) var allowedUntil: Date?
+    private var pendingPause: DispatchWorkItem?
 
     /// Follows the connection state. Main thread only.
     func follow(_ state: AppState) {
@@ -80,12 +84,39 @@ final class Awdl {
                 return false
             }
         }
+        endAllowance()
         Settings.pauseAwdl = enabled
         setRequested(enabled && connected)
         return true
     }
 
+    /// Lets AirDrop work for a while, then pauses it again if the computers are still
+    /// connected. Main thread.
+    func allow(for duration: TimeInterval) {
+        endAllowance()
+        allowedUntil = Date().addingTimeInterval(duration)
+        setRequested(false)
+        Log.info("AirDrop allowed for \(Int(duration / 60)) minutes")
+        let pause = DispatchWorkItem { [weak self] in self?.pauseAgain() }
+        pendingPause = pause
+        // Wall time: the minutes also pass while this Mac sleeps.
+        DispatchQueue.main.asyncAfter(wallDeadline: .now() + duration, execute: pause)
+    }
+
+    /// Ends the time given by `allow`. Main thread.
+    func pauseAgain() {
+        endAllowance()
+        if Settings.pauseAwdl, connected { setRequested(true) }
+    }
+
+    private func endAllowance() {
+        pendingPause?.cancel()
+        pendingPause = nil
+        allowedUntil = nil
+    }
+
     func uninstall() throws {
+        endAllowance()
         setRequested(false)
         Settings.pauseAwdl = false
         try Admin.run("""
@@ -98,10 +129,12 @@ final class Awdl {
     func stop() {
         refreshPrompt?.cancel()
         refreshPrompt = nil
+        endAllowance()
         setRequested(false)
     }
 
     private func connectionChanged(_ connected: Bool) {
+        self.connected = connected
         pendingRestore?.cancel()
         pendingRestore = nil
         if connected {
@@ -111,7 +144,7 @@ final class Awdl {
                 // connected may not see (an iPad waiting for the picture), and nothing else
                 // may wait for it meanwhile. The installed helper serves until then.
                 if !Awdl.isCurrent { refreshInBackground() }
-                setRequested(true)
+                if allowedUntil == nil { setRequested(true) }
             } else if !Settings.awdlPrompted, Awdl.isUp == true {
                 Settings.awdlPrompted = true
                 offerToPause()

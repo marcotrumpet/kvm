@@ -33,7 +33,7 @@ tested on real machines so far, see below), plus an iPhone and iPad app that con
 - **In use from elsewhere**: a panel on the Mac while it is controlled or viewed, with a
   Take Back button.
 - **Wi-Fi**: optionally pauses AWDL (AirDrop's radio hopping) while connected, which removes
-  80–100 ms lag spikes.
+  80–100 ms lag spikes. The menu can allow AirDrop for 10 minutes.
 
 ## Layout
 

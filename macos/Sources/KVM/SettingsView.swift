@@ -231,7 +231,7 @@ struct SettingsView: View {
                             }
                             awdlInstalled = Awdl.isInstalled
                         }
-                    Text("AirDrop's Wi-Fi radio hopping (AWDL) causes lag spikes. While the computers are connected, KVM keeps it off\(awdlUp == false ? " (paused now)" : ""). AirDrop, Sidecar and Universal Control don't work during that time. Installing the helper needs your admin password once.")
+                    Text("AirDrop's Wi-Fi radio hopping (AWDL) causes lag spikes. While the computers are connected, KVM keeps it off\(awdlUp == false ? " (paused now)" : ""). AirDrop, Sidecar and Universal Control don't work during that time; to use them for a moment, choose Allow AirDrop for 10 Minutes in KVM's menu. Installing the helper needs your admin password once.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     if let awdlError {

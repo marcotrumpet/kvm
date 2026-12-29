@@ -88,6 +88,17 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSWindowDelegate {
         if awdl.requested, Awdl.isUp == false {
             menu.addItem(withTitle: "AirDrop paused to reduce lag", action: nil, keyEquivalent: "").isEnabled = false
         }
+        if let until = awdl.allowedUntil {
+            let time = until.formatted(date: .omitted, time: .shortened)
+            menu.addItem(withTitle: "AirDrop allowed until \(time)", action: nil, keyEquivalent: "").isEnabled = false
+            let pause = NSMenuItem(title: "Pause AirDrop Now", action: #selector(pauseAirDrop), keyEquivalent: "")
+            pause.target = self
+            menu.addItem(pause)
+        } else if awdl.requested {
+            let allow = NSMenuItem(title: "Allow AirDrop for 10 Minutes", action: #selector(allowAirDrop), keyEquivalent: "")
+            allow.target = self
+            menu.addItem(allow)
+        }
         if !Permissions.accessibility || !Permissions.inputMonitoring || !s.tapRunning {
             let missing = [
                 Permissions.accessibility ? nil : "Accessibility",
@@ -312,6 +323,14 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSWindowDelegate {
 
     @objc private func returnHere() {
         controller.returnToLocal(notifyPeer: true)
+    }
+
+    @objc private func allowAirDrop() {
+        awdl.allow(for: 10 * 60)
+    }
+
+    @objc private func pauseAirDrop() {
+        awdl.pauseAgain()
     }
 
     @objc private func showSettings() {
