@@ -52,6 +52,9 @@ final class RemoteViewController: UIViewController {
     private var fitHost = Prefs.hostFit
     private let fitButton = UIButton(type: .system)
     private var passwordButton: UIButton?
+    private let sendPicker = SendPicker()
+    /// The transfer in progress, at the bottom.
+    private let transfer = UILabel()
     /// Since when a picture is awaited (asked for, or the link came back), until the first
     /// frame: a stream may take a while to start, or not start at all.
     private var waitingSince: Date?
@@ -132,6 +135,8 @@ final class RemoteViewController: UIViewController {
     private var mouseObservers: [NSObjectProtocol] = []
     /// Briefly not asking for the pointer lock, so iPadOS grants it afresh (`relockPointer`).
     private var relocking = false
+    /// A file or photo picker, or the share sheet, is open: a mouse is for it meanwhile.
+    private var picking = false
     /// Counts reconnections, so only the latest one's checks run.
     private var relockGeneration = 0
 
@@ -146,7 +151,7 @@ final class RemoteViewController: UIViewController {
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
     override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { .all }
-    override var prefersPointerLocked: Bool { !relocking }
+    override var prefersPointerLocked: Bool { !relocking && !picking }
     override var canBecomeFirstResponder: Bool { true }
     override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
 
@@ -174,6 +179,7 @@ final class RemoteViewController: UIViewController {
 
         setUpBar()
         setUpGestures()
+        setUpFiles()
         statusCenter = status.centerYAnchor.constraint(equalTo: view.centerYAnchor)
         NSLayoutConstraint.activate([
             status.centerXAnchor.constraint(equalTo: view.centerXAnchor),
@@ -579,6 +585,10 @@ final class RemoteViewController: UIViewController {
         let password = button("key", "Type password") { [weak self] in self?.typePassword() }
         passwordButton = password
         updatePasswordMenu()
+        let filesButton = button("folder", "Files") {}
+        // Made afresh each time it opens, for the files received.
+        filesButton.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] done in done(self?.fileItems() ?? []) }])
+        filesButton.showsMenuAsPrimaryAction = true
         var displayConfig = UIButton.Configuration.plain()
         displayConfig.image = UIImage(systemName: "rectangle.on.rectangle")
         displayConfig.baseForegroundColor = .white
@@ -630,7 +640,7 @@ final class RemoteViewController: UIViewController {
         help.showsMenuAsPrimaryAction = true
         let macButtons = actions.map { button($0.symbol, $0.title, action: $0.run) } + [help]
 
-        barButtons = [close, keys, modeButton, screen, viewOnlyButton, fitButton, resolutionButton, soundButton, micButton, displayButton, clipboard, password] + macButtons + [info]
+        barButtons = [close, keys, modeButton, screen, viewOnlyButton, fitButton, resolutionButton, soundButton, micButton, displayButton, clipboard, filesButton, password] + macButtons + [info]
         bar.addArrangedSubviews(barButtons)
         bar.axis = .horizontal
         bar.alignment = .center
@@ -837,6 +847,110 @@ final class RemoteViewController: UIViewController {
         alert.addAction(UIAlertAction(title: "Type Password", style: .default) { _ in send(false) })
         alert.addAction(UIAlertAction(title: "Type User Name and Password", style: .default) { _ in send(true) })
         present(alert, animated: true)
+    }
+
+    // MARK: Files
+
+    private func setUpFiles() {
+        transfer.textColor = .white
+        transfer.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+        transfer.textAlignment = .center
+        transfer.lineBreakMode = .byTruncatingMiddle
+        transfer.backgroundColor = UIColor(white: 0.15, alpha: 0.9)
+        transfer.layer.cornerRadius = 10
+        transfer.clipsToBounds = true
+        transfer.isHidden = true
+        transfer.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(transfer)
+        NSLayoutConstraint.activate([
+            transfer.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+            transfer.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -8),
+            transfer.heightAnchor.constraint(equalToConstant: 28),
+            transfer.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, multiplier: 0.8),
+        ])
+        guard let files = model.files else { return }
+        files.objectWillChange.receive(on: RunLoop.main).sink { [weak self] in self?.showTransfer(files.summary) }
+            .store(in: &cancellables)
+        files.notices.receive(on: RunLoop.main).sink { [weak self] notice in
+            guard let self else { return }
+            switch notice {
+            case .sent(let name): showHint("\(name) sent")
+            case .received(let items):
+                showHint("Received \(items.count == 1 ? items[0].lastPathComponent : "\(items.count) items"): in the folder button")
+            case .failed(let message): tellFileProblem(message)
+            }
+        }.store(in: &cancellables)
+        sendPicker.onPreparing = { [weak self] in self?.showTransfer("Reading the files…") }
+        sendPicker.onPicked = { [weak self] folder in
+            guard let self else { return }
+            showTransfer(files.summary)
+            if let folder { files.send(contentsOf: folder) }
+        }
+    }
+
+    private func showTransfer(_ text: String?) {
+        transfer.isHidden = text == nil
+        transfer.text = text.map { "   \($0)   " }
+    }
+
+    private func tellFileProblem(_ message: String) {
+        guard view.window != nil, presentedViewController == nil else {
+            showHint(message)
+            return
+        }
+        let alert = UIAlertController(title: "Files", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    private func fileItems() -> [UIMenuElement] {
+        let name = model.active?.name ?? "the computer"
+        let connected = model.link == .connected
+        let attributes: UIMenuElement.Attributes = connected ? [] : .disabled
+        let send = UIMenu(title: "Send to \(name)", options: .displayInline, children: [
+            UIAction(title: "Photos and Videos…", image: UIImage(systemName: "photo.on.rectangle"), attributes: attributes) { [weak self] _ in
+                guard let self else { return }
+                pick(sendPicker.photos())
+            },
+            UIAction(title: "Files…", image: UIImage(systemName: "doc"), attributes: attributes) { [weak self] _ in
+                guard let self else { return }
+                pick(sendPicker.files())
+            },
+        ])
+        let received = FileTransfers.received
+        let items: [UIMenuElement] = received.isEmpty
+            ? [UIAction(title: "Nothing yet", attributes: .disabled) { _ in }]
+            : received.prefix(8).map { url in
+                UIAction(title: url.lastPathComponent, image: UIImage(systemName: url.hasDirectoryPath ? "folder" : "doc")) { [weak self] _ in
+                    self?.share(url)
+                }
+            }
+        return [send, UIMenu(title: "Received (Files app > KVM)", options: .displayInline, children: items)]
+    }
+
+    private func pick(_ picker: UIViewController) {
+        keyboard.resignFirstResponder()
+        picking = true
+        setNeedsUpdateOfPrefersPointerLocked()
+        present(picker, animated: true) { [weak self] in self?.lockPointerOnceClosed() }
+    }
+
+    /// The system's sheets don't all say when they close.
+    private func lockPointerOnceClosed() {
+        guard presentedViewController == nil else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.lockPointerOnceClosed() }
+            return
+        }
+        picking = false
+        setNeedsUpdateOfPrefersPointerLocked()
+    }
+
+    /// Opens a received file in another app, saves it to Photos, and so on.
+    private func share(_ url: URL) {
+        let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        sheet.popoverPresentationController?.sourceView = view
+        sheet.popoverPresentationController?.sourceRect = barBackground.frame
+        pick(sheet)
     }
 
     // MARK: Moving the bar
@@ -1819,7 +1933,7 @@ private extension UIStackView {
 /// menu any time.
 enum Tip: String, CaseIterable {
     case trackpad, touch, screen, keyboard, pencil, bar
-    case typing, mode, showScreen, viewOnly, fit, resolution, sound, microphone, displays, clipboard, password, spaces
+    case typing, mode, showScreen, viewOnly, fit, resolution, sound, microphone, displays, clipboard, files, password, spaces
 
     /// The Tips menu's two parts; the buttons in the bar's order.
     static let basics: [Tip] = [.trackpad, .touch, .screen, .keyboard]
@@ -1844,6 +1958,7 @@ enum Tip: String, CaseIterable {
         case .microphone: "Microphone"
         case .displays: "Several displays"
         case .clipboard: "Copy and paste"
+        case .files: "Files and photos"
         case .password: "Password"
         case .spaces: "Mission Control and Spaces"
         }
@@ -1867,6 +1982,7 @@ enum Tip: String, CaseIterable {
         case .microphone: "mic"
         case .displays: "rectangle.on.rectangle"
         case .clipboard: "doc.on.clipboard"
+        case .files: "folder"
         case .password: "key"
         case .spaces: "rectangle.3.group"
         }
@@ -1908,6 +2024,8 @@ enum Tip: String, CaseIterable {
             "With more than one display, this button picks which one to show. Or push the pointer past the left or right edge of the picture to go to the next."
         case .clipboard:
             "Copy text or a picture here, tap this button, then paste on the computer. What you copy on the computer comes here by itself."
+        case .files:
+            "Sends photos and files to the computer's Downloads folder. Files the computer sends here are in the same menu, and in the Files app under KVM: send them from the KVM menu on the computer."
         case .password:
             "Types the computer's password and Return, after Face ID or Touch ID. The first tap saves it. Tap it only when the computer shows its password field. Touch and hold for your password manager, or to change or forget the password."
         case .spaces:

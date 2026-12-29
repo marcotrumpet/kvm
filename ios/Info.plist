@@ -2,6 +2,11 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <!-- Files received from the computer (Documents) show in the Files app, as "KVM". -->
+    <key>UIFileSharingEnabled</key>
+    <true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
+    <true/>
     <!-- kvm://pair?id=…&name=… is what the Mac's pairing QR code holds, so scanning it
          with the Camera opens this app. The rest of Info.plist is generated (project.pbxproj). -->
     <key>CFBundleURLTypes</key>

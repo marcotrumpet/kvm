@@ -37,7 +37,7 @@ async fn remote_control_connects_and_types() {
 
     // The computer keeps its paired peer and accepts the phone on the side.
     let (_peer_link, _) = computer.link(other.id());
-    let (_remotes, mut computer_events) = computer.accept_remotes(HashSet::from([phone.id()]));
+    let (remotes, mut computer_events) = computer.accept_remotes(HashSet::from([phone.id()]));
     let (phone_link, mut phone_events) = phone.dial(computer.id());
 
     let Event::Connected { name, peer } = next(&mut phone_events, |e| matches!(e, Event::Connected { .. })).await else {
@@ -73,24 +73,33 @@ async fn remote_control_connects_and_types() {
     assert_eq!(phases, [PEN_DOWN, PEN_MOVE, PEN_MOVE, PEN_AWAY]);
     assert_eq!(got, samples);
 
-    // It shares its clipboard, but doesn't lock the computer or send it files.
+    // It shares its clipboard, but doesn't lock the computer or send it copied files.
     let downloads = std::env::temp_dir().join(format!("kvm-test-downloads-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&downloads);
     kvm_core::set_download_dir(downloads.clone());
     let file = std::env::temp_dir().join(format!("kvm-test-sent-{}.txt", std::process::id()));
     std::fs::write(&file, b"hello").unwrap();
     phone_link.send_lock();
-    phone_link.send_files(vec![file.clone()], false);
+    phone_link.send_files(vec![file.clone()], true);
     phone_link.send_clipboard(b"clip".to_vec());
     assert_eq!(next(&mut computer_events, |e| matches!(e, Event::Clipboard(_))).await, Event::Clipboard(b"clip".to_vec()));
-    let done = next(&mut phone_events, |e| matches!(e, Event::FileSendDone { .. })).await;
-    assert!(matches!(done, Event::FileSendDone { error: Some(_), .. }), "{done:?}");
+    // Whether it hears of the refusal depends on the size: a small file is all across by then.
+    next(&mut phone_events, |e| matches!(e, Event::FileSendDone { .. })).await;
     let mut seen = Vec::new();
     while let Ok(event) = computer_events.try_recv() {
         seen.push(event);
     }
     assert!(!seen.iter().any(|e| matches!(e, Event::LockRequested | Event::FileReceived { .. })), "{seen:?}");
     assert!(!downloads.join(file.file_name().unwrap()).exists());
+
+    // Files sent on purpose go both ways.
+    for (from, to_events) in [(&phone_link, &mut computer_events), (&remotes, &mut phone_events)] {
+        assert!(from.send_files(vec![file.clone()], false).is_some());
+        let received = next(to_events, |e| matches!(e, Event::FileReceived { .. } | Event::FileReceiveFailed { .. })).await;
+        let Event::FileReceived { path, clipboard: false, .. } = received else { panic!("{received:?}") };
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello");
+        assert_eq!(path.parent(), Some(downloads.as_path()));
+    }
 
     // Someone the computer doesn't trust is refused.
     let stranger = node("stranger").await;

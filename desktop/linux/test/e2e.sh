@@ -60,6 +60,12 @@ timeout -k 1 -s INT 8 "$cli" --state /tmp/pad --name iPad run --peer "$host" --r
 kill $term
 check "clicks into text" '[ "$(grep -o "editing: [a-z]*" out | tr "\n" " ")" = "editing: true editing: false " ]'
 
+# A file it sends lands in the Downloads folder.
+mkdir -p pad-files; echo "dall'iPad" > pad-files/from-pad.txt
+timeout -k 1 -s INT 3 "$cli" --state /tmp/pad --name iPad run --peer "$host" --remote --send pad-files/from-pad.txt > out 2>&1
+check "a file from an iPad" '[ "$(cat "$(find "$HOME" -name from-pad.txt | head -1)")" = "dall'"'"'iPad" ]'
+pkill -f "sent a file" # the question whether to show it
+
 # The tray menu, there from the start.
 item=$(dbus-send --session --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.ListNames |
     grep -o 'org.kde.StatusNotifierItem[^"]*')

@@ -6,8 +6,9 @@ Ed25519 endpoint id; only the paired id is accepted. The side with the smaller i
 Remote controls (the iPhone/iPad app) are the exception: they always dial, and a computer
 accepts them on a second link next to the one with its paired peer, from any id in its list
 of paired remote controls, one session at a time. They control and view it and may share
-their clipboard; the computer refuses files (stopping the stream with code 1), `Lock` and
-`WakeAddress` from them.
+their clipboard, and files go both ways when sent on purpose (computers up to 0.28 refuse
+them, stopping the stream with code 1). The computer refuses files copied for pasting
+(`clipboard = true`), `Lock` and `WakeAddress` from them.
 
 ## Channels
 

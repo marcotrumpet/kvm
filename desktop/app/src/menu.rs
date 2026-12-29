@@ -1,5 +1,6 @@
 //! The tray menu: what it shows, and what its entries do.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use kvm_core::EndpointId;
@@ -115,6 +116,10 @@ impl App {
         let mut remotes = Vec::new();
         if cfg!(target_os = "linux") {
             remotes.push(MenuEntry::item("show-code", "Pair With a Code to Scan…"));
+        }
+        let connected = self.connected_remote().and_then(|l| l.session()).map(|s| s.peer().to_string());
+        if let Some(name) = connected.and_then(|id| config.remotes.get(&id)) {
+            remotes.push(MenuEntry::item("send-files-remote", format!("Send Files to {name}…")));
         }
         for (id, name) in &config.remotes {
             remotes.push(MenuEntry::item(&format!("remove-remote:{id}"), format!("Remove {name}")));
@@ -368,6 +373,11 @@ impl App {
                 updater::dont_relaunch();
                 ui::quit()
             }
+            "send-files-remote" => {
+                if let Some(link) = self.connected_remote() {
+                    self.choose_and_send(move |paths| link.send_files(paths, false));
+                }
+            }
             _ if id.starts_with("remove-remote:") => {
                 let removed = id.trim_start_matches("remove-remote:");
                 let mut config = self.config.lock().unwrap();
@@ -407,6 +417,23 @@ impl App {
         }
     }
 
+    /// Asks for files, then sends them.
+    fn choose_and_send(&self, send: impl FnOnce(Vec<PathBuf>) -> Option<u64> + Send + 'static) {
+        let rt = self.rt.clone();
+        std::thread::spawn(move || {
+            let paths = dialog::choose_files("Send Files");
+            if paths.is_empty() {
+                return;
+            }
+            let _rt = rt.enter();
+            let count = paths.len();
+            match send(paths) {
+                Some(transfer) => info!("sending {count} item(s), transfer {transfer}"),
+                None => dialog::tell("KVM", "Not connected any more: the files weren't sent."),
+            }
+        });
+    }
+
     /// An entry of a paired computer's.
     fn chosen_for(&self, peer: &Arc<Peer>, what: &str, choice: &str) {
         match what {
@@ -415,18 +442,8 @@ impl App {
             "view" => self.toggle_viewer(peer),
             "unpair" => self.unpair(peer),
             "send-files" => {
-                let (peer, rt) = (peer.clone(), self.rt.clone());
-                std::thread::spawn(move || {
-                    let paths = dialog::choose_files("Send Files");
-                    if paths.is_empty() {
-                        return;
-                    }
-                    let _rt = rt.enter();
-                    match peer.link.send_files(paths.clone(), false) {
-                        Some(transfer) => info!("sending {} item(s), transfer {transfer}", paths.len()),
-                        None => dialog::tell("KVM", "Not connected to the other computer."),
-                    }
-                });
+                let peer = peer.clone();
+                self.choose_and_send(move |paths| peer.link.send_files(paths, false));
             }
             "shortcut" => {
                 let hotkey = choice.parse::<usize>().ok().and_then(|n| shortcuts().get(n).copied());

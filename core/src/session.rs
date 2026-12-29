@@ -953,11 +953,10 @@ async fn uni_loop(shared: Arc<Shared>) {
                     }
                     Err(err) => warn!("clipboard from peer not received: {err}"),
                 },
-                protocol::STREAM_FILE if shared.peer_is_remote => {
-                    warn!("refusing files from a remote control");
-                    let _ = recv.stop(1u32.into());
+                // A remote control sends files on purpose, never as clipboard contents.
+                protocol::STREAM_FILE => {
+                    crate::files::receive(recv, shared.events.clone(), !shared.peer_is_remote).await;
                 }
-                protocol::STREAM_FILE => crate::files::receive(recv, shared.events.clone()).await,
                 protocol::STREAM_CURSOR => {
                     let Ok(bytes) = recv.read_to_end(protocol::MAX_CURSOR_IMAGE_BYTES).await else { return };
                     match postcard::from_bytes::<CursorImage>(&bytes) {

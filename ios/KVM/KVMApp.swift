@@ -3,7 +3,6 @@ import SwiftUI
 @main
 struct KVMApp: App {
     @StateObject private var model = AppModel()
-    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
@@ -17,13 +16,6 @@ struct KVMApp: App {
                     }
                 }
                 #endif
-                .onChange(of: scenePhase) { _, phase in
-                    switch phase {
-                    case .background: model.suspend()
-                    case .active: model.resume()
-                    default: break
-                    }
-                }
         }
     }
 }

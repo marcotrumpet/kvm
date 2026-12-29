@@ -1,6 +1,6 @@
 # KVM privacy policy
 
-Last updated: 24 December 2026. It covers the KVM apps for iPhone, iPad, Mac, Linux and Windows.
+Last updated: 29 December 2026. It covers the KVM apps for iPhone, iPad, Mac, Linux and Windows.
 
 **KVM has no account, no ads, no analytics and no tracking. Its developer receives none of your data.**
 
@@ -24,6 +24,10 @@ Mac, Linux and Windows copies look for updates on GitHub, which sees the request
 - The list of paired computers, your settings, this device's identity key and a technical log.
 - On iPhone and iPad, a computer's login password if you choose to save it: in the Keychain,
   behind Face ID or Touch ID. It is sent only to that computer, as typed keys, when you ask.
+
+- Files received from a paired device, until you delete them.
+
+On iPhone and iPad, KVM sees only the photos and files you pick to send, not your library.
 
 ## Permissions
 

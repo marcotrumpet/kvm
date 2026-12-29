@@ -425,6 +425,8 @@ impl App {
                     config.remotes.insert(id, name);
                     config.save(&self.config_dir);
                 }
+                drop(config);
+                self.refresh(); // files can be sent to it
             }
             Event::Entered => {
                 let name = self.remote_name();
@@ -440,6 +442,7 @@ impl App {
             Event::Stalled | Event::Disconnected { .. } | Event::TakenBack => {
                 self.release_remote();
                 self.stop_screen(Viewer::Remote);
+                self.refresh();
             }
             Event::Move { dx, dy } if controlling() => {
                 if let Some(exit) = self.injector.motion(dx, dy)
@@ -469,8 +472,13 @@ impl App {
                     let _ = self.clipboard_in.send(ClipboardIn::Contents(copied));
                 }
             }
-            _ => {}
+            event => file_notice(event, || self.remote_name()),
         }
+    }
+
+    /// The link to the connected remote control.
+    pub(crate) fn connected_remote(&self) -> Option<Arc<Link>> {
+        self.remotes.lock().unwrap().clone().filter(|l| l.is_connected())
     }
 
     /// The connected remote control's name.
@@ -1230,24 +1238,7 @@ impl App {
                     }
                 }
             }
-            // Files copied on a Mac arrive for its clipboard (clipboard = true): not offered
-            // for pasting here yet, so only files sent on purpose are announced.
-            Event::FileReceived { path, index, count, clipboard: false, .. } if index + 1 == count => {
-                let peer = peer.name();
-                std::thread::spawn(move || {
-                    let what = if count == 1 { "a file".to_string() } else { format!("{count} files") };
-                    if dialog::ask("KVM", &format!("{peer} sent {what} to your Downloads folder. Show it?")) {
-                        reveal(&path);
-                    }
-                });
-            }
-            Event::FileReceiveFailed { name, error, clipboard: false, .. } => {
-                std::thread::spawn(move || dialog::tell("KVM", &format!("Receiving {name} failed: {error}")));
-            }
-            Event::FileSendDone { error: Some(error), .. } => {
-                std::thread::spawn(move || dialog::tell("KVM", &format!("Sending failed: {error}")));
-            }
-            _ => {}
+            event => file_notice(event, || peer.name()),
         }
     }
 
@@ -1665,6 +1656,29 @@ fn remove_cached_except(cache: &std::path::Path, keep: u64) {
         if entry.file_name().to_string_lossy() != keep.to_string() {
             let _ = std::fs::remove_dir_all(entry.path());
         }
+    }
+}
+
+/// Tells of files sent on purpose (not those copied for pasting) that arrived, and of
+/// transfers that failed. `from`: the sender's name.
+fn file_notice(event: Event, from: impl FnOnce() -> String) {
+    match event {
+        Event::FileReceived { path, index, count, clipboard: false, .. } if index + 1 == count => {
+            let from = from();
+            std::thread::spawn(move || {
+                let what = if count == 1 { "a file".to_string() } else { format!("{count} files") };
+                if dialog::ask("KVM", &format!("{from} sent {what} to your Downloads folder. Show it?")) {
+                    reveal(&path);
+                }
+            });
+        }
+        Event::FileReceiveFailed { name, error, clipboard: false, .. } => {
+            std::thread::spawn(move || dialog::tell("KVM", &format!("Receiving {name} failed: {error}")));
+        }
+        Event::FileSendDone { error: Some(error), .. } => {
+            std::thread::spawn(move || dialog::tell("KVM", &format!("Sending failed: {error}")));
+        }
+        _ => {}
     }
 }
 

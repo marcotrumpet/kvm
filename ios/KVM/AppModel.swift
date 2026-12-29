@@ -63,6 +63,11 @@ final class AppModel: ObservableObject {
     }
 
     let core: Core?
+    /// Files to and from the computer; nil if KVM couldn't start.
+    let files: FileTransfers?
+    /// In the background, keeping the link only until the files are across.
+    private var finishingFiles: AnyCancellable?
+    private var backgroundTask = UIBackgroundTaskIdentifier.invalid
     let startError: String?
     /// Set while viewing; called on the core's thread with each encoded frame. Boxed in a
     /// class: a bare closure in the lock's generic state gained reabstraction thunks on every
@@ -86,10 +91,11 @@ final class AppModel: ObservableObject {
                                 name: UIDevice.current.name)
             self.core = core
             startError = nil
-            Core.setDownloadDirectory(fm.urls(for: .documentDirectory, in: .userDomainMask)[0])
+            files = FileTransfers(core: core)
             Core.setClipboardDirectory(caches.appendingPathComponent("Clipboard"))
         } catch {
             core = nil
+            files = nil
             startError = "\(error)"
             return
         }
@@ -97,6 +103,14 @@ final class AppModel: ObservableObject {
         microphone.onPayload = { [weak self] in self?.core?.sendMicrophone($0) }
         core?.onMachineEvent = { [weak self] event in DispatchQueue.main.async { self?.handle(event) } }
         core?.watchMachines()
+        // Not SwiftUI's scenePhase: the home screen isn't told while the control screen covers it.
+        for (name, react) in [(UIApplication.didEnterBackgroundNotification, AppModel.suspend),
+                              (UIApplication.didBecomeActiveNotification, AppModel.resume)] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                react(self)()
+            }
+        }
     }
 
     // MARK: Pairing
@@ -171,8 +185,10 @@ final class AppModel: ObservableObject {
     }
 
     func disconnect() {
+        stopFinishingFiles()
         core?.leave()
         core?.clearPeer()
+        files?.connectionLost()
         active = nil
         resetLink(to: .idle)
         videoParams = nil
@@ -180,15 +196,52 @@ final class AppModel: ObservableObject {
         forgetPointer()
     }
 
-    /// The app went to the background: iOS suspends it, so drop the link cleanly.
+    /// The app went to the background: iOS suspends it, so drop the link cleanly. With files
+    /// on their way, first use the half a minute or so iOS gives to finish them.
     func suspend() {
         guard active != nil else { return }
         core?.leave()
+        guard let files, files.active, link == .connected, finishingFiles == nil else {
+            dropLink()
+            return
+        }
+        core?.stopVideo()
+        audio.stop()
+        microphone.stop()
+        backgroundTask = UIApplication.shared.beginBackgroundTask { [weak self] in
+            self?.stopFinishingFiles()
+            self?.dropLink()
+        }
+        finishingFiles = files.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] in
+            guard let self, finishingFiles != nil, !files.active else { return }
+            dropLink()
+            stopFinishingFiles()
+        }
+    }
+
+    private func dropLink() {
         core?.clearPeer()
+        files?.connectionLost()
         resetLink(to: .connecting)
     }
 
+    private func stopFinishingFiles() {
+        finishingFiles = nil
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
+
     func resume() {
+        if finishingFiles != nil {
+            // Back while the files were still going: the link is there, take control again.
+            stopFinishingFiles()
+            guard link == .connected else { return }
+            if !Prefs.viewOnly { core?.enter() }
+            updateMicrophone()
+            if let videoParams { core?.requestVideo(videoParams) }
+            return
+        }
         guard let active, let core, link == .connecting, !core.isConnected else { return }
         _ = core.dialPeer(active.id)
     }
@@ -388,6 +441,10 @@ final class AppModel: ObservableObject {
             if !Prefs.viewOnly { core?.enter() }
             DispatchQueue.main.async { [self] in
                 link = .connected
+                guard finishingFiles == nil else {
+                    core?.leave() // in the background: only the files go on
+                    return
+                }
                 updateMicrophone()
                 if let i = computers.firstIndex(where: { $0.id == peer }), computers[i].name != name, !name.isEmpty {
                     computers[i].name = name
@@ -397,9 +454,10 @@ final class AppModel: ObservableObject {
                 if let videoParams { core?.requestVideo(videoParams) }
             }
         case .recovered:
-            if !Prefs.viewOnly { core?.enter() } // a stall hands control back; take it again
             DispatchQueue.main.async {
                 self.link = .connected
+                guard self.finishingFiles == nil else { return }
+                if !Prefs.viewOnly { self.core?.enter() } // a stall hands control back; take it again
                 self.updateMicrophone()
             }
         case .stalled:
@@ -409,7 +467,10 @@ final class AppModel: ObservableObject {
             }
         case .disconnected:
             audio.stop()
-            DispatchQueue.main.async { self.resetLink(to: self.active == nil ? .idle : .connecting) }
+            DispatchQueue.main.async {
+                self.files?.connectionLost()
+                self.resetLink(to: self.active == nil ? .idle : .connecting)
+            }
         case .path(let direct, _):
             DispatchQueue.main.async { self.direct = direct }
         case .latency(let micros):
@@ -434,6 +495,8 @@ final class AppModel: ObservableObject {
             DispatchQueue.main.async { self.edgeExit(edge: edge, along: along) }
         case .clipboard(let payload):
             DispatchQueue.main.async { Clipboard.write(payload) }
+        case .fileSendProgress, .fileSendDone, .fileReceiveProgress, .fileReceived, .fileReceiveFailed:
+            DispatchQueue.main.async { self.files?.handle(event) }
         default:
             break // this device is never controlled and never hosts its screen
         }

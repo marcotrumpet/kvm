@@ -18,6 +18,8 @@ final class RemoteState: ObservableObject {
 final class RemoteHost {
     let core: Core
     let state = RemoteState()
+    /// Files from and to the connected remote control.
+    let files: FileTransfers
     private let injector = Injector()
     private let screenHost: ScreenHost
     private let clipboard: ClipboardSync
@@ -29,6 +31,7 @@ final class RemoteHost {
     /// `core`: a `Core(remotesOf:)` handle.
     init(core: Core) {
         self.core = core
+        files = FileTransfers(core: core)
         screenHost = ScreenHost(core: core)
         clipboard = ClipboardSync(core: core)
         clipboard.shareFiles = false
@@ -100,9 +103,11 @@ final class RemoteHost {
         }
     }
 
+    /// The connected remote control's name. Main thread only.
+    var name: String { state.connectedID.flatMap { state.paired[$0] } ?? "A remote control" }
+
     /// Main thread: show who uses this Mac, if anyone.
     private func updateIndicator() {
-        let name = state.connectedID.flatMap { state.paired[$0] } ?? "A remote control"
         indicator.update(name: name, controlling: state.controlling, viewing: state.sharingScreen)
     }
 
@@ -197,8 +202,9 @@ final class RemoteHost {
             release()
         case .disconnected:
             disconnected()
-        case .path, .latency, .recovered, .videoFrame, .displayList, .edgeExit, .fileSendProgress, .fileSendDone,
-             .fileReceiveProgress, .fileReceived, .fileReceiveFailed, .audio, .lockRequested, .wakeAddress, .takenBack,
+        case .fileSendProgress, .fileSendDone, .fileReceiveProgress, .fileReceived, .fileReceiveFailed:
+            DispatchQueue.main.async { self.files.handle(event) }
+        case .path, .latency, .recovered, .videoFrame, .displayList, .edgeExit, .audio, .lockRequested, .wakeAddress, .takenBack,
              .cursor, .cursorImage, .textFocus:
             break // a remote control never shares its screen, locks or gets controlled
         }

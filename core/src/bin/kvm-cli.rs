@@ -118,6 +118,12 @@ enum Command {
         /// Remote controls already paired.
         #[arg(long, num_args = 1..)]
         allow: Vec<EndpointId>,
+        /// Send these files or folders each time one connects.
+        #[arg(long, num_args = 1..)]
+        send: Vec<PathBuf>,
+        /// Where received files go [default: ~/Downloads].
+        #[arg(long)]
+        downloads: Option<PathBuf>,
     },
 }
 
@@ -180,7 +186,12 @@ async fn main() -> Result<()> {
         }
         Command::Discover { accept } => return watch_node(node, None, accept).await,
         Command::Pair { peer } => return watch_node(node, Some(peer), false).await,
-        Command::Host { allow } => return host_remotes(node, allow).await,
+        Command::Host { allow, send, downloads } => {
+            if let Some(dir) = downloads {
+                kvm_core::set_download_dir(dir);
+            }
+            return host_remotes(node, allow, send).await;
+        }
     };
     println!("me:   {}\npeer: {peer}", node.id());
 
@@ -352,7 +363,7 @@ async fn main() -> Result<()> {
 }
 
 /// Accepts every remote control that asks to pair, and prints what they send.
-async fn host_remotes(node: Node, allow: Vec<EndpointId>) -> Result<()> {
+async fn host_remotes(node: Node, allow: Vec<EndpointId>, send: Vec<PathBuf>) -> Result<()> {
     println!("me: {}", node.id());
     node.set_discoverable(true);
     let mut allowed: std::collections::HashSet<_> = allow.into_iter().collect();
@@ -375,8 +386,11 @@ async fn host_remotes(node: Node, allow: Vec<EndpointId>) -> Result<()> {
                 Event::Connected { .. } => {
                     println!("{event:?}");
                     link.send_clipboard(b"\x00\x01\x00\x0atext/plain\x00\x00\x00\x05hello".to_vec());
+                    if !send.is_empty() {
+                        link.send_files(send.clone(), false);
+                    }
                 }
-                Event::Latency(_) => {}
+                Event::Latency(_) | Event::FileSendProgress { .. } | Event::FileReceiveProgress { .. } => {}
                 other => println!("{other:?}"),
             },
             _ = &mut stop => break,

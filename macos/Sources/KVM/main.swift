@@ -39,7 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Updates.shared.start()
         controller = Controller(core: core)
         remotes = RemoteHost(core: Core(remotesOf: core))
-        menu = StatusMenu(controller: controller, awdl: awdl, openSettings: { [unowned self] in showSettings() })
+        menu = StatusMenu(controller: controller, remotes: remotes, awdl: awdl, openSettings: { [unowned self] in showSettings() })
         awdl.follow(controller.state)
         pairing = Pairing(controller: controller, remotes: remotes)
 

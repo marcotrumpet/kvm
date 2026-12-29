@@ -5,12 +5,14 @@ import Combine
 final class StatusMenu: NSObject, NSMenuDelegate, NSWindowDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let controller: Controller
+    private let remotes: RemoteHost
     private let awdl: Awdl
     private let openSettings: () -> Void
     private var subscriptions = Set<AnyCancellable>()
 
-    init(controller: Controller, awdl: Awdl, openSettings: @escaping () -> Void) {
+    init(controller: Controller, remotes: RemoteHost, awdl: Awdl, openSettings: @escaping () -> Void) {
         self.controller = controller
+        self.remotes = remotes
         self.awdl = awdl
         self.openSettings = openSettings
         super.init()
@@ -121,6 +123,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSWindowDelegate {
             menu.addItem(.separator())
             addItems(for: link, to: menu)
         }
+        addRemoteItems(to: menu)
         menu.addItem(.separator())
 
         let updates = Updates.shared
@@ -182,18 +185,57 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSWindowDelegate {
         view.isEnabled = s.connected || s.viewingPeer
         menu.addItem(view)
         menu.addItem(passwordItem(for: link, peer: peer, enabled: s.connected && !s.stalled && mode.canControl(link.id)))
-        let sendFiles = NSMenuItem(title: "Send Files to \(peer)…", action: #selector(chooseFiles(_:)), keyEquivalent: "")
-        sendFiles.target = self
-        sendFiles.representedObject = link.id
-        sendFiles.isEnabled = s.connected
-        menu.addItem(sendFiles)
+        addSendFiles(link.files, to: peer, enabled: s.connected, in: menu)
         if !s.connected {
             let unlock = NSMenuItem(title: "Unlock \(peer) After Restart…", action: #selector(unlockAfterRestart(_:)), keyEquivalent: "")
             unlock.target = self
             unlock.representedObject = link.id
             menu.addItem(unlock)
         }
-        let files = link.files
+        addFileItems(link.files, of: peer, to: menu)
+        if s.sharingScreen {
+            let sharing = NSMenuItem(title: "Stop Sharing This Screen with \(peer)", action: #selector(stopSharing(_:)), keyEquivalent: "")
+            sharing.target = self
+            sharing.representedObject = link.id
+            menu.addItem(sharing)
+        }
+    }
+
+    /// The connected iPhone or iPad, and what files went or came.
+    private func addRemoteItems(to menu: NSMenu) {
+        let files = remotes.files
+        let connected = remotes.state.connectedID != nil
+        guard connected || !files.recent.isEmpty || files.problem != nil else { return }
+        menu.addItem(.separator())
+        let name = connected ? remotes.name : "iPhone or iPad"
+        if connected {
+            menu.addItem(withTitle: "Connected to \(name)", action: nil, keyEquivalent: "").isEnabled = false
+            addSendFiles(files, to: name, enabled: true, in: menu)
+        }
+        addFileItems(files, of: name, to: menu)
+    }
+
+    /// What a "Send Files" item stands for.
+    private final class FileTarget {
+        let files: FileTransfers
+        let name: String
+
+        init(files: FileTransfers, name: String) {
+            self.files = files
+            self.name = name
+        }
+    }
+
+    private func addSendFiles(_ files: FileTransfers, to name: String, enabled: Bool, in menu: NSMenu) {
+        let item = NSMenuItem(title: "Send Files to \(name)…", action: #selector(chooseFiles(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = FileTarget(files: files, name: name)
+        item.isEnabled = enabled
+        menu.addItem(item)
+    }
+
+    /// Transfers in progress, the last problem and the last files received.
+    private func addFileItems(_ files: FileTransfers, of peer: String, to menu: NSMenu) {
         for p in files.sending.values {
             menu.addItem(withTitle: "Sending \(p.name)… \(p.percent)%", action: nil, keyEquivalent: "").isEnabled = false
         }
@@ -203,20 +245,14 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSWindowDelegate {
         if let problem = files.problem {
             let item = NSMenuItem(title: "⚠︎ \(problem)", action: #selector(clearFileProblem(_:)), keyEquivalent: "")
             item.target = self
-            item.representedObject = link.id
+            item.representedObject = files
             menu.addItem(item)
         }
         if !files.recent.isEmpty {
             let reveal = NSMenuItem(title: "Show Files from \(peer)", action: #selector(revealReceived(_:)), keyEquivalent: "")
             reveal.target = self
-            reveal.representedObject = link.id
+            reveal.representedObject = files
             menu.addItem(reveal)
-        }
-        if s.sharingScreen {
-            let sharing = NSMenuItem(title: "Stop Sharing This Screen with \(peer)", action: #selector(stopSharing(_:)), keyEquivalent: "")
-            sharing.target = self
-            sharing.representedObject = link.id
-            menu.addItem(sharing)
         }
     }
 
@@ -224,10 +260,12 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSWindowDelegate {
         (item.representedObject as? String).flatMap(controller.link)
     }
 
-    /// Where dropped files go: the computer being controlled, else the first connected one.
-    private var dropTarget: PeerLink? {
-        if case .controlling(let id) = controller.state.mode, let link = controller.link(id) { return link }
-        return controller.state.links.first { $0.state.connected }
+    /// Where dropped files go: the computer being controlled, else the first connected one,
+    /// else the connected iPhone or iPad.
+    private var dropTarget: FileTransfers? {
+        if case .controlling(let id) = controller.state.mode, let link = controller.link(id) { return link.files }
+        if let link = controller.state.links.first(where: { $0.state.connected }) { return link.files }
+        return remotes.state.connectedID != nil ? remotes.files : nil
     }
 
     @objc private func checkForUpdates() {
@@ -235,16 +273,16 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSWindowDelegate {
     }
 
     @objc private func chooseFiles(_ item: NSMenuItem) {
-        guard let link = link(of: item) else { return }
-        link.files.chooseAndSend(to: link.name)
+        guard let target = item.representedObject as? FileTarget else { return }
+        target.files.chooseAndSend(to: target.name)
     }
 
     @objc private func revealReceived(_ item: NSMenuItem) {
-        link(of: item)?.files.revealRecent()
+        (item.representedObject as? FileTransfers)?.revealRecent()
     }
 
     @objc private func clearFileProblem(_ item: NSMenuItem) {
-        link(of: item)?.files.clearProblem()
+        (item.representedObject as? FileTransfers)?.clearProblem()
     }
 
     func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
@@ -255,7 +293,7 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSWindowDelegate {
         guard let urls = sender.draggingPasteboard.readObjects(
             forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty else { return false }
         guard let target = dropTarget else { return false }
-        target.files.send(urls)
+        target.send(urls)
         return true
     }
 

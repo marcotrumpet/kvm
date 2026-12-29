@@ -94,6 +94,13 @@ trackpad (pointer locked). The eye button (or Settings > View only) just watches
 isn't controlled until it's turned off. It is paired next to the Mac's other computer, not
 instead of it.
 
+Files go both ways while connected. The folder button sends photos, videos (the originals) and
+files, which arrive where the computer keeps received files. From the computer: Send Files in
+the menu bar or tray menu, or, on a Mac with no other computer connected, drop them on the menu
+bar icon. They land in the Files app, in KVM's folder, and in the folder button's list, to open
+or share. Leaving the app gives a transfer about half a minute more, as long as iOS allows.
+Both sides need a version after 0.28.
+
 ```sh
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim   # once
 open ios/KVM.xcodeproj                                      # then Run; a build phase builds the Rust core
@@ -198,7 +205,7 @@ Controlled from a Mac, iPhone or iPad, Linux does what a Mac does:
   settings, which change the monitor's layout while viewed and put it back afterwards (also
   after a crash, at the next start). An extra screen needs a spare video output that the
   graphics driver lets be switched on; many don't, and the main monitor is fitted instead.
-- **Clipboard**: text, formatted text, pictures and files (files only between computers).
+- **Clipboard**: text, formatted text, pictures and files (copied files only between computers).
   Passwords copied from KeePassXC and others that mark them stay on the computer.
 - **In use**: a panel at the top right says who is controlling or viewing, with Take Back.
 - **Waking**: the display turns on when controlled or viewed. For waking the whole computer,

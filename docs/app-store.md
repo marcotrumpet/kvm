@@ -18,6 +18,8 @@ What to enter in App Store Connect, and what only the account's owner can do.
   Your screen becomes a trackpad and keyboard, or shows the computer's screen with its sound.
   On an iPad, Apple Pencil works on a Mac as a drawing tablet's pen, with pressure and tilt.
 
+  Send photos, videos and files to the computer, and get files from it in the Files app.
+
   Pair by scanning a code on the computer. No account. Everything is encrypted between your
   devices, directly on your network when possible.
 

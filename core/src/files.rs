@@ -236,8 +236,9 @@ async fn send_all(conn: &Connection, transfer: u64, paths: Vec<PathBuf>, clipboa
     Ok(())
 }
 
-/// Receives one entry stream (after its kind byte).
-pub(crate) async fn receive(mut recv: RecvStream, events: EventTx) {
+/// Receives one entry stream (after its kind byte). `allow_clipboard`: whether the peer may
+/// send files as clipboard contents.
+pub(crate) async fn receive(mut recv: RecvStream, events: EventTx, allow_clipboard: bool) {
     let mut len = [0u8; 4];
     if recv.read_exact(&mut len).await.is_err() {
         return;
@@ -255,6 +256,11 @@ pub(crate) async fn receive(mut recv: RecvStream, events: EventTx) {
         warn!("bad file header");
         return;
     };
+    if header.clipboard && !allow_clipboard {
+        warn!("refusing copied files from a remote control");
+        let _ = recv.stop(1u32.into());
+        return;
+    }
     let (transfer, name, clipboard) = (header.transfer, header.path.clone(), header.clipboard);
     match receive_entry(&mut recv, &header, &events).await {
         Ok(path) => {
