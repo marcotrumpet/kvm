@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use iroh::address_lookup::UserData;
-use iroh::endpoint::{ConnectOptions, Connection, presets};
+use iroh::endpoint::{ConnectOptions, Connection, ConnectionError, presets};
 use iroh::{Endpoint, EndpointId, SecretKey};
 use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use n0_future::StreamExt;
@@ -371,17 +371,23 @@ async fn accept_loop(node: Node) {
     while let Some(incoming) = node.endpoint.accept().await {
         let node = node.clone();
         tokio::spawn(async move {
+            let from = incoming.remote_addr();
             let mut accepting = match incoming.accept() {
                 Ok(accepting) => accepting,
-                Err(err) => return warn!("incoming connection failed: {err:#}"),
+                // A stray packet, not a connection: mostly a relay server answering a latency
+                // probe after iroh stopped waiting for it, every half a minute or so.
+                Err(err @ ConnectionError::TransportError(_)) => {
+                    return tracing::debug!("stray packet from {from:?}: {err:#}");
+                }
+                Err(err) => return warn!("incoming connection from {from:?} failed: {err:#}"),
             };
             let alpn = match accepting.alpn().await {
                 Ok(alpn) => alpn,
-                Err(err) => return warn!("incoming connection failed: {err:#}"),
+                Err(err) => return warn!("incoming connection from {from:?} failed: {err:#}"),
             };
             let conn = match accepting.await {
                 Ok(conn) => conn,
-                Err(err) => return warn!("incoming connection failed: {err:#}"),
+                Err(err) => return warn!("incoming connection from {from:?} failed: {err:#}"),
             };
             if alpn == ALPN {
                 node.route_session(conn);
