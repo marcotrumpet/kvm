@@ -91,6 +91,14 @@ impl Inner {
     }
 }
 
+/// How a node finds the others.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    Full,
+    NoMdns,
+    RelayOnly,
+}
+
 /// The wait after a failed attempt, given the one before it.
 fn next_backoff(backoff: Duration, max: Duration) -> Duration {
     (backoff * 2).min(max)
@@ -98,12 +106,31 @@ fn next_backoff(backoff: Duration, max: Duration) -> Duration {
 
 impl Node {
     pub async fn bind(state_dir: &Path, name: impl Into<String>) -> Result<Node> {
-        let name = name.into();
+        Node::bind_paths(state_dir, name.into(), Reach::Full).await
+    }
+
+    /// As [`Node::bind`], but everything goes through a relay server: to try what a device
+    /// that can't reach the other one directly gets.
+    pub async fn bind_relay_only(state_dir: &Path, name: impl Into<String>) -> Result<Node> {
+        Node::bind_paths(state_dir, name.into(), Reach::RelayOnly).await
+    }
+
+    /// As [`Node::bind`], but without mDNS, as on iOS: it starts through a relay and finds the
+    /// direct path from there.
+    pub async fn bind_without_mdns(state_dir: &Path, name: impl Into<String>) -> Result<Node> {
+        Node::bind_paths(state_dir, name.into(), Reach::NoMdns).await
+    }
+
+    async fn bind_paths(state_dir: &Path, name: String, reach: Reach) -> Result<Node> {
         let secret_key = load_or_create_identity(state_dir)?;
         // Behind a web proxy (offices), relay traffic goes through it: iroh's relays use
         // HTTPS on port 443, which networks that block UDP usually still allow. The apps
         // set HTTPS_PROXY from the system's settings when the environment has none.
-        let endpoint = Endpoint::builder(presets::N0)
+        let mut builder = Endpoint::builder(presets::N0);
+        if reach == Reach::RelayOnly {
+            builder = builder.clear_ip_transports();
+        }
+        let endpoint = builder
             .proxy_from_env()
             .secret_key(secret_key)
             .alpns(vec![ALPN.to_vec(), PAIR_ALPN.to_vec()])
@@ -113,7 +140,7 @@ impl Node {
             .context("binding endpoint")?;
         // iOS only allows multicast with an entitlement Apple grants on request, so there
         // the remote control finds its computers by id (n0 DNS) instead of mDNS.
-        let mdns = if cfg!(target_os = "ios") {
+        let mdns = if cfg!(target_os = "ios") || reach != Reach::Full {
             None
         } else {
             let mdns = MdnsAddressLookup::builder()

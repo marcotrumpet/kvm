@@ -11,7 +11,7 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use n0_future::StreamExt;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::input::{HeldInputs, MotionHistory, MotionReceiver, MotionSender, Release};
 use crate::protocol::{self, Control, Cursor, CursorImage, Datagram, Motion, PROTOCOL_VERSION, PenSample};
@@ -22,6 +22,9 @@ pub const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(250);
 pub const STALL_AFTER: Duration = Duration::from_secs(1);
 /// No pong for this long: drop the connection so the link reconnects.
 pub const DEAD_AFTER: Duration = Duration::from_secs(5);
+/// The same through a relay server, where a second's delay is no sign of a lost link.
+const RELAY_STALL_AFTER: Duration = Duration::from_secs(3);
+const RELAY_DEAD_AFTER: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Clipboard contents larger than this are not shared (send big things as files).
 pub const MAX_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
@@ -642,7 +645,7 @@ fn send_ping(shared: &Shared) {
     let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
     let now = Instant::now();
     let mut pings = shared.pings.lock().unwrap();
-    pings.retain(|_, sent| now.duration_since(*sent) < DEAD_AFTER);
+    pings.retain(|_, sent| now.duration_since(*sent) < RELAY_DEAD_AFTER);
     pings.insert(nonce, now);
     drop(pings);
     shared.send(Control::Ping { nonce });
@@ -851,18 +854,20 @@ async fn heartbeat_loop(shared: Arc<Shared>) {
         send_ping(&shared);
         let now_ms = shared.started.elapsed().as_millis() as u64;
         let silent = Duration::from_millis(now_ms - shared.last_pong_ms.load(Ordering::Acquire));
-        if silent >= DEAD_AFTER {
+        let (stall_after, dead_after) =
+            if shared.video.relayed() { (RELAY_STALL_AFTER, RELAY_DEAD_AFTER) } else { (STALL_AFTER, DEAD_AFTER) };
+        if silent >= dead_after {
             warn!("no heartbeat for {silent:?}, closing connection");
             shared.conn.close(1u32.into(), b"heartbeat timeout");
             return;
         }
-        if silent >= STALL_AFTER && !stalled {
+        if silent >= stall_after && !stalled {
             stalled = true;
             warn!("no heartbeat for {silent:?}, releasing input");
             shared.controlling.store(false, Ordering::Release);
             shared.rx.lock().unwrap().release(&shared.events);
             let _ = shared.events.send(Event::Stalled);
-        } else if silent < STALL_AFTER && stalled {
+        } else if silent < stall_after && stalled {
             stalled = false;
             let _ = shared.events.send(Event::Recovered);
         }
@@ -878,13 +883,16 @@ async fn path_loop(shared: Arc<Shared>) {
         let direct = path.is_ip();
         if last_direct != Some(direct) {
             last_direct = Some(direct);
+            shared.video.set_relayed(!direct);
+            info!("connected to {} {}", shared.peer_name, if direct { "directly" } else { "through a relay" });
             let _ = shared.events.send(Event::Path { direct, rtt: path.rtt() });
         }
     }
 }
 
 fn start_rate_control(shared: &Arc<Shared>, max_kbps: u32) {
-    let mut rc = RateController::new(max_kbps);
+    let mut relayed = shared.video.relayed();
+    let mut rc = RateController::new(max_kbps, relayed);
     let _ = shared.events.send(Event::VideoBitrate(rc.kbps()));
     shared.video.take_stats(); // drop measurements from an earlier viewing
     let task = tokio::spawn({
@@ -894,6 +902,15 @@ fn start_rate_control(shared: &Arc<Shared>, max_kbps: u32) {
             tick.tick().await;
             loop {
                 tick.tick().await;
+                if relayed != shared.video.relayed() {
+                    // Another path: nothing learned about the old one holds.
+                    relayed = !relayed;
+                    rc = RateController::new(max_kbps, relayed);
+                    shared.video.take_stats();
+                    info!("video bitrate {} kbit/s {}", rc.kbps(), if relayed { "through the relay" } else { "on the direct path" });
+                    let _ = shared.events.send(Event::VideoBitrate(rc.kbps()));
+                    continue;
+                }
                 if let Some(kbps) = rc.tick(shared.video.take_stats(), tokio::time::Instant::now()) {
                     let _ = shared.events.send(Event::VideoBitrate(kbps));
                 }

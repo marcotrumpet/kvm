@@ -8,7 +8,7 @@
 //! Stream layout: `STREAM_VIDEO: u8 | seq: u64 LE | flags: u8 | payload`.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,6 +40,12 @@ const FLAG_KEYFRAME: u8 = 1;
 pub(crate) const RATE_TICK: Duration = Duration::from_millis(500);
 const MIN_KBPS: u32 = 1_000;
 const START_KBPS: u32 = 12_000;
+/// Through a relay server. The public ones carry about 350 kbit/s per connection; anything over
+/// that queues up in front of the heartbeats, and of the messages that find a direct path.
+const RELAY_MIN_KBPS: u32 = 150;
+const RELAY_START_KBPS: u32 = 250;
+/// Frames are tiny at that rate and the way is long: more of them are on it at once.
+const RELAY_MAX_IN_FLIGHT: usize = 16;
 /// Extra delivery delay (over the best seen) that counts as queueing, at least. Wi-Fi
 /// jitter alone reaches 20-30 ms, so this has to sit above it.
 const QUEUEING_THRESHOLD_MS: f64 = 40.0;
@@ -115,14 +121,28 @@ pub(crate) struct VideoSender {
     seq: AtomicU64,
     in_flight: Arc<AtomicUsize>,
     refused: AtomicU32,
+    /// The link goes through a relay server.
+    relayed: AtomicBool,
     /// (sum of delivery ms, count) of non-key frames since the last tick.
     delivery: Arc<Mutex<(f64, u32)>>,
 }
 
 impl VideoSender {
+    pub fn set_relayed(&self, relayed: bool) {
+        self.relayed.store(relayed, Ordering::Release);
+    }
+
+    pub fn relayed(&self) -> bool {
+        self.relayed.load(Ordering::Acquire)
+    }
+
+    fn max_in_flight(&self) -> usize {
+        if self.relayed() { RELAY_MAX_IN_FLIGHT } else { MAX_IN_FLIGHT }
+    }
+
     /// Returns false if the frame was refused because the link is behind.
     pub fn send(&self, conn: &Connection, payload: Vec<u8>, keyframe: bool) -> bool {
-        if self.in_flight.fetch_add(1, Ordering::AcqRel) >= MAX_IN_FLIGHT {
+        if self.in_flight.fetch_add(1, Ordering::AcqRel) >= self.max_in_flight() {
             self.in_flight.fetch_sub(1, Ordering::AcqRel);
             self.refused.fetch_add(1, Ordering::Relaxed);
             return false;
@@ -151,7 +171,7 @@ impl VideoSender {
     /// Whether a new frame would be accepted now. The app asks before encoding; a "no"
     /// counts towards congestion.
     pub fn can_send(&self) -> bool {
-        let ok = self.in_flight.load(Ordering::Acquire) < MAX_IN_FLIGHT;
+        let ok = self.in_flight.load(Ordering::Acquire) < self.max_in_flight();
         if !ok {
             self.refused.fetch_add(1, Ordering::Relaxed);
         }
@@ -198,6 +218,7 @@ async fn send_frame(conn: &Connection, seq: u64, keyframe: bool, payload: &[u8])
 /// goes back to the rate it had, and allows for that much from then on.
 pub(crate) struct RateController {
     kbps: f64,
+    min_kbps: f64,
     max_kbps: f64,
     /// Best mean delivery time seen: the path's baseline without queueing. Drifts up
     /// slowly so a path change (e.g. relay to direct and back) is re-learned.
@@ -251,17 +272,20 @@ const CEILING_PROBE: f64 = 1.08;
 const HOLD_AFTER_CREEP: Duration = Duration::from_secs(1);
 
 impl RateController {
-    pub fn new(max_kbps: u32) -> RateController {
+    /// `relayed`: the link goes through a relay server.
+    pub fn new(max_kbps: u32, relayed: bool) -> RateController {
+        let (min_kbps, start_kbps) = if relayed { (RELAY_MIN_KBPS, RELAY_START_KBPS) } else { (MIN_KBPS, START_KBPS) };
         let max_kbps = max_kbps.max(MIN_KBPS) as f64;
         RateController {
-            kbps: (START_KBPS as f64).min(max_kbps),
+            kbps: (start_kbps as f64).min(max_kbps),
+            min_kbps: min_kbps as f64,
             max_kbps,
             base_ms: None,
             last_mean_ms: None,
             hold_until: None,
             delayed_ticks: 0,
             creeping_ticks: 0,
-            slow_start: true,
+            slow_start: !relayed, // it starts near what a relay carries
             ceiling: None,
             calm_since: None,
             cut: None,
@@ -340,7 +364,7 @@ impl RateController {
             // Back at the rate before the cuts.
         } else if congested {
             self.ceiling = Some(before);
-            self.kbps = (self.kbps * DECREASE).max(MIN_KBPS as f64);
+            self.kbps = (self.kbps * DECREASE).max(self.min_kbps);
             self.hold_until = Some(now + HOLD_AFTER_DECREASE);
             self.delayed_ticks = 0;
             self.creeping_ticks = 0;
@@ -351,7 +375,7 @@ impl RateController {
         } else if self.creeping_ticks >= CREEP_TICKS {
             // The queue keeps growing: step back before it counts as congestion.
             self.ceiling = Some(before);
-            self.kbps = (self.kbps * CREEP_DECREASE).max(MIN_KBPS as f64);
+            self.kbps = (self.kbps * CREEP_DECREASE).max(self.min_kbps);
             self.hold_until = Some(now + HOLD_AFTER_CREEP);
             self.creeping_ticks = 0;
             self.slow_start = false;
@@ -547,7 +571,7 @@ mod tests {
 
     #[test]
     fn rate_reaches_the_ceiling_fast_then_backs_off_on_sustained_queueing() {
-        let mut rc = RateController::new(40_000);
+        let mut rc = RateController::new(40_000, false);
         let mut t = Instant::now();
         assert_eq!(rc.kbps(), START_KBPS);
         // Healthy Wi-Fi (30 ms delivery): slow start reaches the ceiling within ~2.5 s.
@@ -572,6 +596,21 @@ mod tests {
         t += HOLD_AFTER_DECREASE;
         assert!(rc.tick(flowing(30.0), t).is_some());
         assert!(rc.kbps() > 30_000 && rc.kbps() < 33_000);
+    }
+
+    #[test]
+    fn a_relay_gets_no_more_than_it_carries() {
+        let mut rc = RateController::new(40_000, true);
+        assert_eq!(rc.kbps(), RELAY_START_KBPS);
+        let mut t = Instant::now();
+        let (rates, _) = simulate(&mut rc, &mut t, 120, 350.0);
+        assert!(rates.iter().all(|r| (RELAY_MIN_KBPS..=450).contains(r)), "{rates:?}");
+        // Congestion can push it below what a direct link would settle for.
+        for _ in 0..20 {
+            rc.tick(LinkStats { refused: 20, mean_delivery_ms: None }, t);
+            t += RATE_TICK;
+        }
+        assert_eq!(rc.kbps(), RELAY_MIN_KBPS);
     }
 
     /// A link that carries `capacity_kbps`: delivery barely moves well below it, creeps up
@@ -608,7 +647,7 @@ mod tests {
     #[test]
     fn rate_settles_below_the_link_instead_of_sawing() {
         let capacity = 36_000.0;
-        let mut rc = RateController::new(40_000);
+        let mut rc = RateController::new(40_000, false);
         let mut t = Instant::now();
         // Finding the link may overshoot once.
         let (_, hard) = simulate(&mut rc, &mut t, 40, capacity);
@@ -624,7 +663,7 @@ mod tests {
 
     #[test]
     fn creeping_delivery_stops_the_climb_before_congestion() {
-        let mut rc = RateController::new(100_000);
+        let mut rc = RateController::new(100_000, false);
         let mut t = Instant::now();
         rc.tick(flowing(6.0), t); // baseline
         t += RATE_TICK;
@@ -646,7 +685,7 @@ mod tests {
 
     #[test]
     fn climbs_slowly_near_the_last_overshoot_and_probes_past_it_after_a_calm() {
-        let mut rc = RateController::new(100_000);
+        let mut rc = RateController::new(100_000, false);
         let mut t = Instant::now();
         rc.tick(flowing(6.0), t);
         t += RATE_TICK;
@@ -694,7 +733,7 @@ mod tests {
             (3, 43.0), (0, 38.0), (3, 35.0), (4, 46.0), (0, 39.0), (0, 36.0), (0, 36.0), (4, 43.0), (0, 38.0), (0, 50.0),
             (0, 38.0), (0, 40.0), (0, 45.0), (0, 60.0), (0, 46.0), (0, 42.0), (0, 51.0), (0, 59.0),
         ];
-        let mut rc = RateController::new(40_000);
+        let mut rc = RateController::new(40_000, false);
         let mut t = Instant::now();
         let mut rates = Vec::new();
         for (refused, ms) in seen.into_iter().cycle().take(360) {
@@ -714,7 +753,7 @@ mod tests {
 
     #[test]
     fn busy_link_counts_as_congestion_and_rate_has_a_floor() {
-        let mut rc = RateController::new(30_000);
+        let mut rc = RateController::new(30_000, false);
         let t = Instant::now();
         // An occasional skipped frame is fine.
         assert!(rc.tick(LinkStats { refused: 1, mean_delivery_ms: None }, t).is_none());

@@ -26,6 +26,12 @@ struct Cli {
     /// Name shown to other machines [default: hostname].
     #[arg(long)]
     name: Option<String>,
+    /// Go through a relay server only, as when the other machine can't be reached directly.
+    #[arg(long)]
+    relay_only: bool,
+    /// Don't look on the local network, as iPhone and iPad don't.
+    #[arg(long, conflicts_with = "relay_only")]
+    no_mdns: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -154,7 +160,11 @@ async fn main() -> Result<()> {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_else(|_| "kvm-cli".into())
     });
-    let node = Node::bind(&state, host).await?;
+    let node = match (cli.relay_only, cli.no_mdns) {
+        (true, _) => Node::bind_relay_only(&state, host).await?,
+        (_, true) => Node::bind_without_mdns(&state, host).await?,
+        _ => Node::bind(&state, host).await?,
+    };
     let (peer, remote, synthetic, bench, view, asked, save, script, send, clip, clip_files, displays, wake_address, exit_after) = match cli.command {
         Command::Run {
             peer, synthetic, bench, view, size, fit, text_size, display, audio, cursor, remote, save, script, kbps, send, clip, clip_files,

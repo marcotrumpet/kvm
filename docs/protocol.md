@@ -55,6 +55,9 @@ one-way loss stalls both sides.
 - **1 s without a pong:** release everything held, drop control on both sides (`Stalled`).
 - **Pongs resume:** `Recovered`, but control stays local.
 - **5 s without a pong:** close the connection; the link reconnects.
+- **Through a relay server** the limits are 3 s and 10 s: a second's delay there is no sign of a
+  lost link. Video starts at 250 kbit/s (the public relays carry about 350), and starts over at
+  the usual rate once the path is direct.
 
 ## Unidirectional streams
 
