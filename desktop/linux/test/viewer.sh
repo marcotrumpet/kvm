@@ -120,9 +120,11 @@ python3 - > woken <<'P' &
 import socket
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.bind(("", 9)); s.settimeout(15)
+print("listening", flush=True)
 p = s.recv(200)
 print(p == b"\xff" * 6 + p[6:12] * 16, p[6:12].hex(":"))
 P
+soon 'grep -q listening woken' # Python can take longer to start than the app to send
 kill "${apps% *}"
 soon 'grep -q "disconnected from" a/kvm/kvm.log'
 here xdotool key ctrl+alt+k
