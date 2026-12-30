@@ -96,7 +96,8 @@ final class StatusMenu: NSObject, NSMenuDelegate, NSWindowDelegate {
             let pause = NSMenuItem(title: "Pause AirDrop Now", action: #selector(pauseAirDrop), keyEquivalent: "")
             pause.target = self
             menu.addItem(pause)
-        } else if awdl.requested {
+        } else if Settings.pauseAwdl {
+            // Also while nothing is connected: the pause then waits its turn.
             let allow = NSMenuItem(title: "Allow AirDrop for 10 Minutes", action: #selector(allowAirDrop), keyEquivalent: "")
             allow.target = self
             menu.addItem(allow)

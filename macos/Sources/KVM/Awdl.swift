@@ -90,8 +90,8 @@ final class Awdl {
         return true
     }
 
-    /// Lets AirDrop work for a while, then pauses it again if the computers are still
-    /// connected. Main thread.
+    /// Lets AirDrop work for a while, then pauses it again if the computers are connected by
+    /// then. Main thread.
     func allow(for duration: TimeInterval) {
         endAllowance()
         allowedUntil = Date().addingTimeInterval(duration)
