@@ -9,6 +9,8 @@
 # and released too, each with its own feed. ADD_ONLY=1: no Mac build; sign those and add
 # them to the existing release v<VERSION>, with its notes (the workflow publishes the Mac
 # app as soon as it is built, and the Windows and Linux apps once they are).
+# LINUX_ONLY=1: a new release with just dist/KVM-linux-x86_64.tar.gz (desktop/linux/package.sh);
+# the other apps stay at the version they have.
 set -euo pipefail
 trap 'echo "error: $(basename "$0") line $LINENO: $BASH_COMMAND" >&2' ERR
 [ "${TRACE:-0}" = 1 ] && set -x # TRACE=1: print each command
@@ -25,6 +27,13 @@ SPARKLE_DIR="$ROOT/target/sparkle"
 
 [ -n "$VERSION" ] || { echo "error: no VERSION in build.sh"; exit 1; }
 ADD_ONLY="${ADD_ONLY:-0}"
+LINUX_ONLY="${LINUX_ONLY:-0}"
+if [ "$LINUX_ONLY" = 1 ]; then
+    [ "$ADD_ONLY" != 1 ] || { echo "error: LINUX_ONLY makes a release, ADD_ONLY adds to one"; exit 1; }
+    # (grep reads it all: with -q, strings would end with an error.)
+    tar -xzOf "$DIST/KVM-linux-x86_64.tar.gz" kvm/kvm | strings | grep -F "KVM-APP-VERSION=$VERSION;" >/dev/null \
+        || { echo "error: dist/KVM-linux-x86_64.tar.gz isn't $VERSION: run desktop/linux/package.sh"; exit 1; }
+fi
 git -C "$ROOT" diff --quiet HEAD || { echo "error: commit your changes first (the release is built from HEAD)"; exit 1; }
 if [ "$ADD_ONLY" = 1 ]; then
     if [ "${PUBLISH:-1}" = 1 ] && ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
@@ -57,7 +66,7 @@ elif [ -z "$NOTES" ]; then
     fi
 fi
 
-[ "$ADD_ONLY" = 1 ] || VERSION="$VERSION" ALLOW_UNNOTARIZED=1 ./build.sh
+[ "$ADD_ONLY" = 1 ] || [ "$LINUX_ONLY" = 1 ] || VERSION="$VERSION" ALLOW_UNNOTARIZED=1 ./build.sh
 
 echo "==> Appcast"
 # Prints: sparkle:edSignature="..." length="..."
@@ -98,10 +107,10 @@ FEED
 }
 
 ASSETS=()
-if [ "$ADD_ONLY" != 1 ]; then
+if [ "$ADD_ONLY" != 1 ] && [ "$LINUX_ONLY" != 1 ]; then
     feed appcast.xml "KVM" KVM-macos.zip "" $'\n      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>'
 fi
-if [ -f "$DIST/KVM-windows-setup.exe" ]; then
+if [ -f "$DIST/KVM-windows-setup.exe" ] && [ "$LINUX_ONLY" != 1 ]; then
     feed appcast-windows.xml "KVM for Windows" KVM-windows-setup.exe \
         'sparkle:os="windows" sparkle:installerArguments="/SILENT /SP- /NOCANCEL"'
 fi
@@ -130,6 +139,10 @@ if [ "$ADD_ONLY" != 1 ]; then
             ASSETS+=("$CARRIED/${f%%:*}")
         fi
     done
+    if [ "$LINUX_ONLY" = 1 ]; then # and so do Macs (without it, stop)
+        gh release download "$BEFORE" --repo "$REPO" --pattern appcast.xml --dir "$CARRIED"
+        ASSETS+=("$CARRIED/appcast.xml")
+    fi
 fi
 
 if [ "$ADD_ONLY" = 1 ]; then
