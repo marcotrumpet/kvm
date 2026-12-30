@@ -65,7 +65,7 @@ impl Rect {
         x >= self.left && y >= self.top && x < self.right() && y < self.bottom()
     }
 
-    fn union(&self, other: &Rect) -> Rect {
+    pub fn union(&self, other: &Rect) -> Rect {
         let (left, top) = (self.left.min(other.left), self.top.min(other.top));
         Rect {
             left,
@@ -266,6 +266,42 @@ impl Arrangement {
     }
 }
 
+/// For drawing and dragging the arrangement: where the peer's desktop goes in this one's
+/// coordinates. Both are bounding boxes.
+pub fn placed(peer: &Rect, local: &Rect, side: Side, offset: Option<f64>) -> Rect {
+    let horizontal = matches!(side, Side::Left | Side::Right);
+    let spare = if horizontal { local.height - peer.height } else { local.width - peer.width };
+    let along = offset.unwrap_or(spare / 2.0);
+    let (left, top) = match side {
+        Side::Left => (local.left - peer.width, local.top + along),
+        Side::Right => (local.right(), local.top + along),
+        Side::Top => (local.left + along, local.top - peer.height),
+        Side::Bottom => (local.left + along, local.bottom()),
+    };
+    Rect { left, top, ..*peer }
+}
+
+/// The side and offset nearest to the peer's desktop dropped at `dropped` (this one's
+/// coordinates): against the side its center is most beyond, overlapping this desktop along
+/// it by at least a quarter of the shorter of the two.
+pub fn snap(dropped: &Rect, local: &Rect) -> (Side, f64) {
+    let dx = (dropped.left + dropped.right() - local.left - local.right()) / (dropped.width + local.width);
+    let dy = (dropped.top + dropped.bottom() - local.top - local.bottom()) / (dropped.height + local.height);
+    let horizontal = dx.abs() >= dy.abs();
+    let side = match (horizontal, if horizontal { dx } else { dy } < 0.0) {
+        (true, true) => Side::Left,
+        (true, false) => Side::Right,
+        (false, true) => Side::Top,
+        (false, false) => Side::Bottom,
+    };
+    let (start, length, along) = match horizontal {
+        true => (dropped.top - local.top, dropped.height, local.height),
+        false => (dropped.left - local.left, dropped.width, local.width),
+    };
+    let overlap = length.min(along) / 4.0;
+    (side, start.clamp(overlap - length, along - overlap))
+}
+
 /// Which of `rects` has its side facing the other computer at `along`: nearest along it
 /// first (0 if it spans `along`), then nearest the boundary between the two desktops.
 fn facing(rects: &[Rect], along: f64, depth: impl Fn(&Rect) -> f64) -> Option<usize> {
@@ -287,6 +323,24 @@ fn facing(rects: &[Rect], along: f64, depth: impl Fn(&Rect) -> f64) -> Option<us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dragged_desktop_snaps_to_the_nearest_side() {
+        let local = Rect { left: 0.0, top: 0.0, width: 2000.0, height: 1000.0 };
+        let at = |left, top| Rect { left, top, width: 1000.0, height: 800.0 };
+        assert_eq!(snap(&at(2100.0, 100.0), &local), (Side::Right, 100.0));
+        assert_eq!(snap(&at(-900.0, -50.0), &local), (Side::Left, -50.0));
+        assert_eq!(snap(&at(500.0, 900.0), &local), (Side::Bottom, 500.0));
+        assert_eq!(snap(&at(2100.0, 5000.0), &local).0, Side::Bottom);
+        // Never quite past the corner: a quarter stays in touch.
+        assert_eq!(snap(&at(2300.0, 990.0), &local), (Side::Right, 800.0));
+        // Dropped where it already is, it stays there.
+        for side in Side::ALL {
+            let there = placed(&at(0.0, 0.0), &local, side, Some(120.0));
+            assert_eq!(snap(&there, &local), (side, 120.0));
+        }
+        assert_eq!(placed(&at(0.0, 0.0), &local, Side::Right, None).top, 100.0);
+    }
 
     fn display(id: u32, left: i32, top: i32, width: u32, height: u32) -> Display {
         Display { id, name: String::new(), left, top, width, height, main: id == 1 }

@@ -23,6 +23,7 @@ pub mod sound;
 pub mod text_focus;
 pub mod updater;
 pub mod viewer;
+pub mod window;
 
 pub use inject::Injector;
 
@@ -153,9 +154,6 @@ pub mod capture {
             };
         }
     }
-
-    /// Moving the pointer across at the sides of the desktop works here.
-    pub const EDGES: bool = true;
 
     /// Which sides of the desktop lead to which computer (the id [`Delegate::crossed`] gets).
     /// Call again when the monitors change.
@@ -528,7 +526,7 @@ pub mod ui {
     }
 
     /// The app icon's look at 32x32, as ARGB32 in network byte order.
-    fn icon() -> ksni::Icon {
+    pub(super) fn icon() -> ksni::Icon {
         const N: i32 = 32;
         let mut data = Vec::with_capacity((N * N * 4) as usize);
         for py in 0..N {

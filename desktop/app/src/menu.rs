@@ -6,11 +6,14 @@ use std::sync::Arc;
 use kvm_core::EndpointId;
 use kvm_platform::edges::Side;
 use kvm_platform::viewer;
-use kvm_platform::{Copied, Hotkey, MenuEntry, capture, dialog, microphone, ui, updater};
+use kvm_platform::{Copied, Hotkey, MenuEntry, dialog, microphone, ui, updater};
 use tracing::info;
 
 use crate::app::{App, ClipboardIn, Mode, Peer, PeerState, TAKE_BACK, TAKE_BACK_REMOTE, Viewer, open};
 use crate::config::{COPIED_FILES_LIMITS, Config, Quality, shortcuts};
+
+/// Settings have a window of their own: the menu keeps what is used every day.
+const SETTINGS: bool = cfg!(target_os = "linux");
 
 /// An entry that may not be possible now.
 fn item(id: String, label: String, enabled: bool) -> MenuEntry {
@@ -89,6 +92,41 @@ impl App {
             menu.push(MenuEntry::Separator);
         }
 
+        if SETTINGS {
+            self.everyday_menu(&config, &mut menu);
+        } else {
+            self.whole_menu(&config, &peers, &mut menu);
+        }
+        menu.push(MenuEntry::Separator);
+        menu.push(MenuEntry::item("quit", "Quit KVM"));
+        ui::set_menu(menu);
+        ui::set_tooltip(&self.status());
+    }
+
+    /// The rest of the menu where everything else is in the Settings window.
+    fn everyday_menu(&self, config: &Config, menu: &mut Vec<MenuEntry>) {
+        if let Some(name) = self.paired_remote_name(config) {
+            menu.push(MenuEntry::item("send-files-remote", format!("Send Files to {name}…")));
+        }
+        menu.push(MenuEntry::item("received", "Show Received Files"));
+        if self.sharing() {
+            menu.push(MenuEntry::item("stop-sharing", "Stop Sharing This Screen"));
+        }
+        menu.push(MenuEntry::Separator);
+        menu.push(MenuEntry::item("settings", "Settings…"));
+        if updater::available() {
+            menu.push(MenuEntry::item("update", "Check for Updates…"));
+        }
+    }
+
+    /// The connected iPhone's or iPad's name.
+    fn paired_remote_name(&self, config: &Config) -> Option<String> {
+        let id = self.connected_remote()?.session()?.peer().to_string();
+        config.remotes.get(&id).cloned()
+    }
+
+    /// The rest of the menu where there is no Settings window: pairing and settings too.
+    fn whole_menu(&self, config: &Config, peers: &[Arc<Peer>], menu: &mut Vec<MenuEntry>) {
         let s = self.state.lock().unwrap();
         let mut machines: Vec<MenuEntry> = s
             .discovered
@@ -114,11 +152,7 @@ impl App {
         menu.push(MenuEntry::check("pairing", "Allow Pairing (2 minutes)", s.pairing_until.is_some()));
         drop(s);
         let mut remotes = Vec::new();
-        if cfg!(target_os = "linux") {
-            remotes.push(MenuEntry::item("show-code", "Pair With a Code to Scan…"));
-        }
-        let connected = self.connected_remote().and_then(|l| l.session()).map(|s| s.peer().to_string());
-        if let Some(name) = connected.and_then(|id| config.remotes.get(&id)) {
+        if let Some(name) = self.paired_remote_name(config) {
             remotes.push(MenuEntry::item("send-files-remote", format!("Send Files to {name}…")));
         }
         for (id, name) in &config.remotes {
@@ -130,18 +164,7 @@ impl App {
         }
         menu.push(MenuEntry::Submenu { label: "iPhone and iPad".into(), children: remotes });
         menu.push(MenuEntry::Separator);
-        let mut received = vec![MenuEntry::item("received", "Show Received Files")];
-        if cfg!(target_os = "linux") {
-            received.push(MenuEntry::Separator);
-            received.push(MenuEntry::disabled(format!("Saved in {}", config.received_dir().display())));
-            received.push(MenuEntry::item("receive-in", "Save in Another Folder…"));
-            if config.download_dir.is_some() {
-                received.push(MenuEntry::item("receive-in-downloads", "Save in Downloads"));
-            }
-            menu.push(MenuEntry::Submenu { label: "Received Files".into(), children: received });
-        } else {
-            menu.append(&mut received);
-        }
+        menu.push(MenuEntry::item("received", "Show Received Files"));
         if self.sharing() {
             menu.push(MenuEntry::item("stop-sharing", "Stop Sharing This Screen"));
         }
@@ -154,53 +177,16 @@ impl App {
         menu.push(MenuEntry::check("swap", "Mac's Command Key Is Ctrl", config.swap_ctrl_cmd));
         menu.push(MenuEntry::check("wake", "Wake a Computer When Switching to It", config.wake_peer));
         menu.push(MenuEntry::check("lock", "Lock All Screens Together", config.lock_together));
-        if viewer::supported() && viewer::EXTRAS {
-            menu.push(MenuEntry::Submenu { label: "Screen Viewer".into(), children: self.viewer_menu(&config) });
-        } else if viewer::supported() {
+        if viewer::supported() {
             menu.push(MenuEntry::check("view-only", "View Only (Clicking Doesn't Take Control)", config.view_only));
-        }
-        if cfg!(target_os = "linux") {
-            menu.push(MenuEntry::check("indicator", "Show Who Is Using This Computer", config.show_indicator));
         }
         if microphone::supported() {
             menu.push(MenuEntry::check("microphone", "Send Microphone While Controlling", config.send_microphone));
         }
         if updater::available() {
             menu.push(MenuEntry::item("update", "Check for Updates…"));
-            if cfg!(target_os = "linux") {
-                menu.push(MenuEntry::check("auto-update", "Install Updates Automatically", config.auto_update));
-            }
         }
         menu.push(MenuEntry::item("log", "Show Log"));
-        menu.push(MenuEntry::Separator);
-        menu.push(MenuEntry::item("quit", "Quit KVM"));
-        ui::set_menu(menu);
-        ui::set_tooltip(&self.status());
-    }
-
-    /// How other computers' screens are shown here.
-    fn viewer_menu(&self, config: &Config) -> Vec<MenuEntry> {
-        let v = config.viewer;
-        let quality = Quality::ALL.iter().enumerate();
-        let quality = quality.map(|(n, (q, label))| MenuEntry::check(&format!("viewer:quality:{n}"), *label, v.quality == *q));
-        let text = [(1, "More Space"), (0, "Default"), (2, "Larger"), (3, "Largest")];
-        let text = text.map(|(n, label)| MenuEntry::check(&format!("viewer:text:{n}"), label, v.text_size == n));
-        let mut menu = vec![
-            item("viewer:full-screen".into(), "Full Screen\tF11".into(), viewer::is_open()),
-            MenuEntry::Separator,
-            MenuEntry::Submenu { label: "Quality".into(), children: quality.collect() },
-            MenuEntry::check("viewer:match", "Match the Window's Size", v.match_window),
-            MenuEntry::check("viewer:fit", "Resize the Other Desktop to Fit", v.fit_host),
-            MenuEntry::Submenu { label: "Text Size There".into(), children: text.into() },
-        ];
-        if viewer::decodes_hevc() {
-            menu.push(MenuEntry::check("viewer:hevc", "HEVC (Sharper, More Work for This Computer)", v.hevc));
-        }
-        menu.push(MenuEntry::check("viewer:sound", "Play Its Sound", v.sound));
-        menu.push(MenuEntry::Separator);
-        menu.push(MenuEntry::check("viewer:hover", "Take Control When the Pointer Comes In", v.hover));
-        menu.push(MenuEntry::check("view-only", "View Only (Clicking Doesn't Take Control)", config.view_only));
-        menu
     }
 
     fn receive_in(&self, folder: Option<std::path::PathBuf>) {
@@ -253,11 +239,17 @@ impl App {
                 });
                 menu.push(MenuEntry::Submenu { label: "Display".into(), children: children.collect() });
             }
+            if shown && viewer::EXTRAS {
+                menu.push(MenuEntry::item("viewer:full-screen", "Full Screen\tF11"));
+            }
         }
         if !connected && config.peer(&id.to_string()).is_some_and(|p| p.wake_address.is_some()) {
             menu.push(MenuEntry::item(&format!("wake-up:{id}"), "Wake It Up"));
         }
         menu.push(item(format!("send-files:{id}"), "Send Files…".into(), connected));
+        if SETTINGS {
+            return menu;
+        }
         menu.push(MenuEntry::Separator);
         let current = config.peer(&id.to_string()).and_then(|p| p.hotkey);
         let mut keys: Vec<MenuEntry> = shortcuts()
@@ -270,20 +262,6 @@ impl App {
         }
         keys.push(MenuEntry::check(&format!("shortcut:{id}:none"), "None", current.is_none()));
         menu.push(MenuEntry::Submenu { label: "Shortcut".into(), children: keys });
-        if capture::EDGES {
-            let current = config.peer(&id.to_string()).and_then(|p| p.side());
-            let side = |name: &str, label: &str, on| MenuEntry::check(&format!("edge:{id}:{name}"), label, on);
-            let mut sides = vec![side("none", "Off", current.is_none())];
-            for (s, label) in [
-                (Side::Left, "On the Left"),
-                (Side::Right, "On the Right"),
-                (Side::Top, "Above"),
-                (Side::Bottom, "Below"),
-            ] {
-                sides.push(side(s.name(), label, current == Some(s)));
-            }
-            menu.push(MenuEntry::Submenu { label: "Move the Pointer Across".into(), children: sides });
-        }
         menu.push(MenuEntry::Separator);
         menu.push(MenuEntry::item(&format!("unpair:{id}"), format!("Unpair {name}")));
         menu
@@ -297,15 +275,7 @@ impl App {
                 self.set_pairing_mode(on);
             }
             #[cfg(target_os = "linux")]
-            "show-code" => {
-                self.set_pairing_mode(true);
-                let name = crate::config::computer_name();
-                kvm_platform::qr::show(&pairing_link(&self.node.id().to_string(), &name), "Pair an iPhone or iPad", &[
-                    "Scan this with the Camera, or in the KVM app tap +",
-                    "and Scan Pairing Code. Then allow it on this computer.",
-                    "The code works for 2 minutes.",
-                ]);
-            }
+            "settings" => self.open_settings(),
             "clipboard" | "swap" | "lock" | "wake" | "view-only" | "microphone" | "indicator" | "auto-update" => {
                 let mut config = self.config.lock().unwrap();
                 let setting = match id {
@@ -344,9 +314,7 @@ impl App {
                     self.take_back(viewer);
                 }
             }
-            "copy-id" => {
-                let _ = self.clipboard_in.send(ClipboardIn::Contents(Copied { text: Some(self.node.id().to_string()), ..Default::default() }));
-            }
+            "copy-id" => self.copy(self.node.id().to_string()),
             "pair-clipboard" => {
                 let text = kvm_platform::clipboard::Clipboard::new().ok().and_then(|mut c| c.text()).unwrap_or_default();
                 let id = text.trim().to_lowercase();
@@ -391,6 +359,9 @@ impl App {
             }
             _ => {
                 let Some((what, id)) = id.split_once(':') else { return };
+                if what == "copy" {
+                    return self.copy(id.into());
+                }
                 if what == "pair" {
                     let Ok(peer) = id.parse::<EndpointId>() else { return };
                     let _rt = self.rt.enter();
@@ -415,6 +386,11 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Puts text on this computer's clipboard.
+    fn copy(&self, text: String) {
+        let _ = self.clipboard_in.send(ClipboardIn::Contents(Copied { text: Some(text), ..Default::default() }));
     }
 
     /// Asks for files, then sends them.
@@ -446,7 +422,11 @@ impl App {
                 self.choose_and_send(move |paths| peer.link.send_files(paths, false));
             }
             "shortcut" => {
-                let hotkey = choice.parse::<usize>().ok().and_then(|n| shortcuts().get(n).copied());
+                // One of the usual ones, or any other as the Settings window recorded it.
+                let hotkey = match choice.parse::<usize>() {
+                    Ok(n) => shortcuts().get(n).copied(),
+                    Err(_) => serde_json::from_str(choice).ok(),
+                };
                 let mut config = self.config.lock().unwrap();
                 config.set_hotkey(&peer.id.to_string(), hotkey);
                 config.save(&self.config_dir);
@@ -463,8 +443,9 @@ impl App {
                 }
             }
             "edge" => {
+                let (side, offset) = choice.split_once(',').unwrap_or((choice, ""));
                 let mut config = self.config.lock().unwrap();
-                config.set_edge(&peer.id.to_string(), Side::named(choice));
+                config.set_edge(&peer.id.to_string(), Side::named(side), offset.parse().ok());
                 config.save(&self.config_dir);
                 drop(config);
                 self.update_edges();
@@ -477,7 +458,7 @@ impl App {
 
 /// What the code to scan holds (docs/protocol.md), as the Mac shows it.
 #[cfg(any(target_os = "linux", test))]
-fn pairing_link(id: &str, name: &str) -> String {
+pub(crate) fn pairing_link(id: &str, name: &str) -> String {
     let mut link = format!("kvm://pair?id={id}&name=");
     for b in name.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {

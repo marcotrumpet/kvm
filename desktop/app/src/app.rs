@@ -81,7 +81,7 @@ pub(crate) struct PeerDisplay {
     pub main: bool,
     /// Where it is on the peer's desktop: x, y, width, height. Windows doesn't say.
     #[serde(default)]
-    frame: Option<[f64; 4]>,
+    pub frame: Option<[f64; 4]>,
 }
 
 impl Peer {
@@ -157,6 +157,8 @@ pub struct App {
     sound: Mutex<Option<SoundPlayer>>,
     /// When a file last went or came.
     last_transfer: Mutex<Option<Instant>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) settings: crate::settings::Window,
 }
 
 /// The link a viewer of this screen is at the other end of.
@@ -270,6 +272,8 @@ impl App {
             viewer_changes: AtomicU32::new(0),
             sound: Mutex::new(None),
             last_transfer: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            settings: Default::default(),
         })
     }
 
@@ -1253,8 +1257,6 @@ impl App {
                 self.refresh();
             }
             NodeEvent::PairRequest { id, name, code, remote } => {
-                #[cfg(target_os = "linux")]
-                kvm_platform::qr::close(); // scanned: the question comes instead
                 if remote {
                     let app = self.clone();
                     std::thread::spawn(move || {
@@ -1350,10 +1352,6 @@ impl App {
         let _rt = self.rt.enter();
         self.node.set_discoverable(on);
         self.state.lock().unwrap().pairing_until = on.then(|| Instant::now() + PAIRING_WINDOW);
-        #[cfg(target_os = "linux")]
-        if !on {
-            kvm_platform::qr::close();
-        }
         self.refresh();
     }
 
@@ -1364,6 +1362,8 @@ impl App {
             self.set_pairing_mode(false);
         }
         ui::set_tooltip(&self.status());
+        #[cfg(target_os = "linux")]
+        self.update_settings();
     }
 
     // MARK: Clipboard
@@ -1546,6 +1546,8 @@ impl App {
         self.update_microphone();
         self.update_indicator();
         self.update_menu();
+        #[cfg(target_os = "linux")]
+        self.update_settings();
     }
 
     pub fn shutdown(&self) {

@@ -139,43 +139,49 @@ and on Macs with an older KVM, it clicks and drags.
 > on a dummy graphics card, in Docker), where typing, clicking, edges, the clipboard,
 > sound, updates and the screen are read back, and with the iPhone app in the simulator.
 > Not tried yet: encoding on a graphics card, sound on a real PC, desktops' own locking
-> and shortcuts, turning the display on, Wake-on-LAN. Reports and logs (tray menu > Show
-> Log) are welcome.
+> and shortcuts, turning the display on, Wake-on-LAN. Reports and logs (Show Log, in the tray
+> menu on Windows and in Settings > General on Linux) are welcome.
+
+On Linux the tray menu holds what is used every day (control and view a computer, send files,
+stop sharing) and **Settings…** opens a window with the rest: pairing, shortcuts, where the
+screens are, sharing, the screen viewer. On Windows everything is in the tray menu.
 
 A tray app that pairs with a Mac as its other computer: share mouse and keyboard both ways
 (Ctrl+Alt+K switches, like the Mac's shortcut), and the clipboard: text, and files copied in
-Finder or Explorer (sent ahead up to 500 MB, or the limit set under Send Copied Files in the
-tray menu, then pasted like local ones). The Mac's Command
+Finder or Explorer (sent ahead up to 500 MB, or the limit set under Send Copied Files,
+then pasted like local ones). The Mac's Command
 keys act as Ctrl on Windows (and Ctrl as Command the other way), so shortcuts stay under
-the same fingers; the tray menu turns that off. The iPhone and iPad app can control it too
-(mouse, keyboard, typed text). On Linux: iPhone and iPad > Pair With a Code to Scan in the
-tray menu, then scan it with the Camera. Or Allow Pairing in the tray menu, then in the app tap
-+ > Enter Computer ID with the ID from Pair Over the Internet > Copy This Computer's ID;
-paired ones are listed (and removed) under iPhone and iPad. Files: Send Files in the tray
+the same fingers, unless that is turned off. The iPhone and iPad app can control it too
+(mouse, keyboard, typed text). On Linux: turn on pairing in
+Settings > iPhone and iPad and scan the code with the Camera. On Windows: Allow Pairing in the
+tray menu, then in the app tap + > Enter Computer ID with the ID from Pair Over the Internet >
+Copy This Computer's ID. Paired ones are listed (and removed) under iPhone and iPad. Files: Send Files in the tray
 menu (or from the Mac's menu bar icon to this computer); they arrive in Downloads, or on
-Linux in the folder chosen under Received Files. Locking
-either computer locks both (the tray menu turns it off). The Mac's screen viewer and
+Linux in the folder chosen in Settings > Sharing. Locking
+either computer locks both, unless that is turned off. The Mac's screen viewer and
 the iPhone/iPad app can show the Windows screen (DXGI capture, Media Foundation H.264 on the
 GPU's encoder when there is one, else in software; `KVM_SOFTWARE_ENCODER=1` forces software; every
 display; Stop Sharing This Screen in the tray), and Windows can show the Mac's screen (View
 … Screen in the tray; click the picture to control the Mac there, unless View Only is on). The
 Linux screen can be shared too (see below), and Linux can show the
 Mac's screen the same way when FFmpeg is installed (see below). Send Microphone While
-Controlling (tray menu) makes this computer's microphone the Mac's "KVM Microphone" while
+Controlling makes this computer's microphone the Mac's "KVM Microphone" while
 you control the Mac (Opus; needs the Mac app's microphone driver, Settings > Microphone,
 and a Mac app from this version on; on Linux, PulseAudio or PipeWire). The other way, on
 Linux, the controlling Mac's or iPhone's microphone becomes "KVM Microphone" here, a source
 call apps can choose (made with `pactl` at startup, decoded with FFmpeg; not on Windows,
 which would need an audio driver).
 
-To pair: open KVM Settings on the Mac, then on Windows choose the Mac under Pair With in
-the tray menu (or Allow Pairing on Windows and pair from the Mac), and check the code.
+To pair: open KVM Settings on the Mac, then choose the Mac under Pair With in the tray menu
+(Windows) or in Settings > Computers (Linux), or allow pairing here and pair from the Mac, and
+check the code.
 On a Mac that already has another computer paired, the new one is added next to it (or,
 if you choose, instead of it).
 
 Where mDNS is blocked (guest and office networks), pair by ID instead: Pair Over the
 Internet > Copy This Computer's ID, or copy the Mac's ID (KVM Settings > Pair over the
-internet) and choose Pair With the ID on the Clipboard. Behind a web proxy, the system's
+internet) and choose Pair With the ID on the Clipboard (on Linux, both are in Settings >
+Computers). Behind a web proxy, the system's
 proxy setting is used (Windows' Internet Settings; GNOME's on Linux, or `HTTPS_PROXY`). If
 Windows Firewall asks, allow KVM on private networks.
 
@@ -191,7 +197,7 @@ zenity or kdialog.
 It updates itself, from the same releases and signing key as the Mac app: once a day it looks
 for a new version, checks its signature, and restarts as that when nobody has been using the
 computer for half a minute. A version that doesn't start is undone and the one before put
-back. Install Updates Automatically (tray menu) turns this into a question; Check for
+back. Install updates automatically (Settings > General) turns this into a question; Check for
 Updates… installs right away. Versions up to 0.24.5 can't: install the next one by hand. It
 needs `curl` and `tar`; only the program is replaced, not the menu entry.
 
@@ -215,18 +221,23 @@ Controlled from a Mac, iPhone or iPad, Linux does what a Mac does:
 Controlling other computers, Linux does what a Mac does too (tested between two test desktops;
 on the real PC the viewer and the shortcut, not yet a real mouse or touchpad):
 
-- **Several computers**: each has its own part of the tray menu, with its shortcut and the side
-  of this desktop it is on (Move the Pointer Across).
+- **Several computers**: in Settings > Computers each has its shortcut (any with Ctrl, Alt or
+  Super, or a function key: press it there), and the pointer moves across to the ones dragged to
+  a side of this desktop.
 - **Mouse**: raw motion and smooth scrolling, through XInput2.
 - **Viewer**: View Its Screen shows it with its sound, and its pointer drawn here, without
-  waiting for the network. Click the picture to control it there (or just move into it: Screen
-  Viewer > Take Control When the Pointer Comes In), and push the pointer out of the picture, or
+  waiting for the network. Click the picture to control it there (or just move into it, if
+  Settings > Screen Viewer says so), and push the pointer out of the picture, or
   use the shortcut, to come back. F11 is full screen; files dropped on the window are sent.
   Quality, that desktop resized to the window, its text size, HEVC (decoded on the processor,
-  so off at first) and sound are in the tray menu too, under Screen Viewer; which of its
-  displays is under its own name.
+  so off at first) and sound are in Settings > Screen Viewer too; which of its displays is
+  under its name in the tray menu.
 - **Waking**: switching to a computer that is asleep wakes it, on the same network, once it has
   been connected.
+
+The Settings window is a process of its own, so nothing that goes wrong in it touches the
+connection. It is made with [egui](https://github.com/emilk/egui) and drawn in software: it needs
+no graphics driver, and nothing installed. Screen readers can't read it yet.
 
 The picture is encoded on the graphics card through the system's FFmpeg (NVENC on NVIDIA,
 VA-API on Intel and AMD), else on the processor with FFmpeg's x264, else with Cisco's
@@ -248,7 +259,7 @@ Locally: `cargo run -p kvm-desktop`. `desktop/linux/package.sh` builds the x86_6
 into `dist/` from any machine with Docker, and `desktop/linux/test/run.sh` runs the tests that
 need a desktop (`desktop/linux/test/run.sh desktop/linux/test/e2e.sh`: the app itself, driven
 by `kvm-cli`; `control.sh`: the app controlling two of them; `viewer.sh`: two apps, one viewing
-the other).
+the other; `settings.sh`: the Settings window, with the mouse and keyboard).
 
 ## Testing without the app
 

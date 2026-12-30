@@ -70,17 +70,7 @@ pkill -f "sent a file" # the question whether to show it
 item=$(dbus-send --session --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.ListNames |
     grep -o 'org.kde.StatusNotifierItem[^"]*')
 check "tray menu" 'dbus-send --session --print-reply --dest=$item /MenuBar com.canonical.dbusmenu.GetLayout \
-    int32:0 int32:-1 array:string: | grep -q "Allow Pairing"'
-
-# The code to scan, read off the screen: the link the iPhone app opens.
-item_id=$(dbus-send --session --print-reply --dest=$item /MenuBar com.canonical.dbusmenu.GetLayout \
-    int32:0 int32:-1 array:string: | grep -B40 "Code to Scan" | grep '^ *int32' | tail -1 | grep -o '[0-9]*$')
-dbus-send --session --print-reply --dest=$item /MenuBar com.canonical.dbusmenu.Event \
-    int32:$item_id string:clicked variant:int32:0 uint32:0 >/dev/null
-sleep 2; import -window root code.png
-check "code to scan" 'zbarimg -q --raw code.png | grep -q "^kvm://pair?id=$host&name=$(cat /etc/hostname)$"'
-xdotool search --name "KVM pairing code" windowactivate --sync key Escape; sleep 1
-check "closed with Escape" '! xdotool search --name "KVM pairing code" >/dev/null'
+    int32:0 int32:-1 array:string: | grep -q "Settings…"'
 
 # Until the viewer is connected and the desktop is as it asked.
 fitted() { for _ in $(seq 60); do [ "$(layout)" = "$before" ] || break; sleep 0.25; done; sleep 0.5; }

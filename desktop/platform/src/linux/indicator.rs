@@ -140,16 +140,21 @@ pub(super) fn scale(conn: &RustConnection) -> f32 {
 
 /// The desktop's sans-serif font (fontconfig finds it).
 pub(super) fn font() -> Result<Font> {
+    let (bytes, collection_index) = font_file("sans-serif:medium")?;
+    Font::from_bytes(bytes, FontSettings { collection_index, ..Default::default() }).map_err(|err| anyhow::anyhow!("{err}"))
+}
+
+/// The font fontconfig picks for `pattern`, and which one in its file.
+pub(super) fn font_file(pattern: &str) -> Result<(Vec<u8>, u32)> {
     let out = std::process::Command::new("fc-match")
-        .args(["-f", "%{file}\n%{index}", "sans-serif:medium"])
+        .args(["-f", "%{file}\n%{index}", pattern])
         .output()
         .context("fc-match")?;
     let out = String::from_utf8_lossy(&out.stdout).into_owned();
     let (file, index) = out.split_once('\n').context("no font found")?;
     // The upper half of the index picks a variable font's instance.
     let collection_index = index.trim().parse::<u32>().unwrap_or(0) & 0xFFFF;
-    let bytes = std::fs::read(file).with_context(|| file.to_string())?;
-    Font::from_bytes(bytes, FontSettings { collection_index, ..Default::default() }).map_err(|err| anyhow::anyhow!("{err}"))
+    Ok((std::fs::read(file).with_context(|| file.to_string())?, collection_index))
 }
 
 pub(super) fn width(font: &Font, text: &str, px: f32) -> f32 {

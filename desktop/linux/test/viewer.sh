@@ -10,6 +10,17 @@ check() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; failed=1; fi
 soon() { for _ in $(seq 32); do eval "$1" 2>/dev/null && return; sleep 0.25; done; false; }
 here() { DISPLAY=:7 "$@"; }
 there() { DISPLAY=:8 "$@"; }
+tree=/tmp/settings.txt
+. /src/desktop/linux/test/ui.sh
+screen() { here "$@"; }
+# Chooses these on a page of the Settings window, and closes it.
+in_settings() {
+    rm -f "$tree"; choose "Settings…"
+    soon '[ -s "$tree" ] && [ -n "$(settings_window)" ]'; sleep 0.3
+    for label in "$@"; do press "$label"; done
+    here xdotool windowfocus --sync "$(settings_window)" key ctrl+w
+    soon '! pgrep kvm-settings'
+}
 
 Xorg :8 -config /opt/xorg.conf -noreset -logfile /tmp/xorg8.log vt8 -sharevts > /dev/null 2>&1 &
 soon 'there xset q > /dev/null'
@@ -25,7 +36,7 @@ echo "{\"peers\": [{\"id\": \"$b\", \"name\": \"There\", \"hotkey\": $key,
 echo "{\"peers\": [{\"id\": \"$a\", \"name\": \"Here\"}], \"lock_together\": false, \"show_indicator\": false,
     \"download_dir\": \"/tmp/b/received\"}" > b/kvm/config.json
 XDG_CONFIG_HOME=/tmp/b XDG_DOWNLOAD_DIR=/tmp/b HOME=/tmp/b DISPLAY=:8 "$kvm" & apps=$!
-XDG_CONFIG_HOME=/tmp/a "$kvm" & apps="$apps $!"
+XDG_CONFIG_HOME=/tmp/a KVM_SETTINGS_TREE=$tree "$kvm" & apps="$apps $!"
 soon 'grep -q "connected to" a/kvm/kvm.log'
 sleep 0.5
 
@@ -38,17 +49,10 @@ finish() {
     exit $failed
 }
 
-# The tray's menu, by label.
-bus() { dbus-send --session --print-reply --reply-timeout=3000 --dest="$item" /MenuBar com.canonical.dbusmenu."$@"; }
-choose() {
-    local n
-    n=$(bus GetLayout int32:0 int32:-1 array:string: | grep -B60 "\"$1\"" | grep '^ *int32' | tail -1 | grep -o '[0-9]*$')
-    bus Event int32:"$n" string:clicked variant:int32:0 uint32:0 > /dev/null
-}
 item=org.kde.StatusNotifierItem-${apps##* }-1
 choose "View Its Screen"
 check "the viewer opens" 'soon "here xdotool search --name \".s Screen$\" > window"'
-[ $failed = 0 ] || { bus GetLayout int32:0 int32:-1 array:string: | grep 'variant  *string'; finish; }
+[ $failed = 0 ] || { menu | grep 'variant  *string'; finish; }
 window=$(tail -1 window)
 # (xdotool counts the title bar twice.)
 where() { read -r X Y WIDTH HEIGHT < <(here xwininfo -id "$window" | awk '/Absolute|Width|Height/ {print $NF}' | xargs); }
@@ -86,7 +90,7 @@ echo "da qui" > "/tmp/a file.txt"
 here python3 /src/desktop/linux/test/drop.py "$window" "file:///tmp/a%20file.txt"
 check "a file dropped on it is sent" 'soon "grep -q \"da qui\" \"b/received/a file.txt\""'
 
-choose "Take Control When the Pointer Comes In"; sleep 0.5
+in_settings "Screen Viewer" "Take control when the pointer comes in"; sleep 0.5
 here xdotool mousemove $((X + WIDTH / 2)) 5; sleep 0.2
 for f in 0.05 0.2 0.5; do here xdotool mousemove $((X + WIDTH / 2)) $((Y + $(python3 -c "print(int($HEIGHT * $f))"))); sleep 0.1; done
 check "on hover too, when wanted" 'soon "[ \$(grep -c \"controlling \" a/kvm/kvm.log) = 2 ]"'
@@ -100,12 +104,12 @@ check "full screen" 'soon "here xprop -id $window _NET_WM_STATE | grep -q FULLSC
 here xdotool key Escape
 check "and back" 'soon "! here xprop -id $window _NET_WM_STATE | grep -q FULLSCREEN"'
 before=$(there xrandr | grep ' connected')
-choose "Resize the Other Desktop to Fit"
+in_settings "Screen Viewer" "Resize it to fit"
 check "the other desktop takes the window's size" 'soon "[ \"\$(there xrandr | grep \" connected\")\" != \"\$before\" ]"'
 choose "Close Its Screen"
 copy() { echo "$1" > "$1"; echo "file:///tmp/$1" | here xclip -selection clipboard -t text/uri-list; }
 copy one; check "copied files are sent" 'soon "grep -q \"sharing 1 copied\" a/kvm/kvm.log"'
-choose Off; sleep 0.3; copy two; sleep 1.5
+in_settings "Sharing" "Up to 500 MB" "Off"; sleep 0.3; copy two; sleep 1.5
 check "or not, when turned off" '[ "$(grep -c "sharing 1 copied" a/kvm/kvm.log)" = 1 ]'
 
 check "closed" 'soon "! here xdotool search --name \".s Screen$\""'

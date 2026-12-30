@@ -5,6 +5,10 @@ members = ["core", "ffi", "awdl-helper", "desktop/platform", "desktop/app"]
 [profile.release]
 strip = true
 
+# It draws the Linux app's Settings window pixel by pixel: 50 times slower otherwise.
+[profile.dev.package.kvm-platform]
+opt-level = 2
+
 # libc only exposes some XNU networking items for macOS; netdev and netwatch use them on
 # iOS too. The copies in vendor/ are patched for iOS (marked "KVM patch"); drop them once fixed upstream.
 [patch.crates-io]

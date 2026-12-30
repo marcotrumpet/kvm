@@ -7,7 +7,7 @@ use kvm_platform::Hotkey;
 use kvm_platform::edges::Side;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// The paired computers, in the order they were paired.
@@ -219,12 +219,13 @@ impl Config {
         }
     }
 
-    /// Puts a computer past this side (or none). Another one there loses it.
-    pub fn set_edge(&mut self, id: &str, side: Option<Side>) {
+    /// Puts a computer past this side (or none), its desktop starting `offset` along it (none:
+    /// centered). Another one there loses it.
+    pub fn set_edge(&mut self, id: &str, side: Option<Side>, offset: Option<i32>) {
         let side = side.map(|s| s.name().to_string());
         for peer in &mut self.peers {
             if peer.id == id {
-                peer.edge = side.clone();
+                (peer.edge, peer.edge_offset) = (side.clone(), offset);
             } else if side.is_some() && peer.edge == side {
                 peer.edge = None;
             }
@@ -256,8 +257,8 @@ impl PeerConfig {
     }
 }
 
-/// The shortcuts to choose from: Ctrl+Alt with K, J, 1, 2, 3 and 4. (Any other can be written
-/// in config.json.)
+/// The shortcuts to choose from: Ctrl+Alt with K, J, 1, 2, 3 and 4. (The Linux app's
+/// Settings record any other.)
 pub fn shortcuts() -> Vec<HotkeyConfig> {
     [0x0E, 0x0D, 0x1E, 0x1F, 0x20, 0x21].map(|hid| Hotkey { hid, ..Hotkey::DEFAULT }.into()).into()
 }
@@ -363,8 +364,8 @@ mod tests {
         assert_ne!(config.peer("b").unwrap().hotkey, config.peer("a").unwrap().hotkey);
         config.set_hotkey("b", Some(Hotkey::DEFAULT.into()));
         assert_eq!(config.peer("a").unwrap().hotkey, None);
-        config.set_edge("a", Some(Side::Left));
-        config.set_edge("b", Some(Side::Left));
+        config.set_edge("a", Some(Side::Left), Some(40));
+        config.set_edge("b", Some(Side::Left), None);
         assert_eq!((config.peer("a").unwrap().side(), config.peer("b").unwrap().side()), (None, Some(Side::Left)));
         config.add_peer("a", "A2");
         assert_eq!(config.peers.len(), 2);

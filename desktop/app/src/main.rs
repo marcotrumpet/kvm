@@ -8,6 +8,8 @@ mod app;
 mod clipboard;
 mod config;
 mod menu;
+#[cfg(target_os = "linux")]
+mod settings;
 
 use std::sync::{Arc, Mutex};
 
@@ -71,6 +73,10 @@ fn run() -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         std::hint::black_box(&VERSION_MARK);
+        if std::env::args_os().nth(1).is_some_and(|a| a == settings::ARGUMENT) {
+            settings::show();
+            return Ok(());
+        }
         if updater::watch() {
             return Ok(());
         }

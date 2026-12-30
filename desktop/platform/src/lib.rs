@@ -33,7 +33,7 @@ impl Hotkey {
 
     pub fn label(&self) -> String {
         let mut parts = Vec::new();
-        for (on, name) in [(self.ctrl, "Ctrl"), (self.alt, "Alt"), (self.shift, "Shift"), (self.meta, "Win")] {
+        for (on, name) in [(self.ctrl, "Ctrl"), (self.alt, "Alt"), (self.shift, "Shift"), (self.meta, if cfg!(windows) { "Win" } else { "Super" })] {
             if on {
                 parts.push(name.to_string());
             }
@@ -49,7 +49,17 @@ fn key_name(hid: u16) -> String {
         0x1E..=0x26 => ((b'1' + (hid - 0x1E) as u8) as char).to_string(),
         0x27 => "0".into(),
         0x3A..=0x45 => format!("F{}", hid - 0x39),
-        0x2C => "Space".into(),
+        0x28..=0x38 => {
+            let names = ["Enter", "Esc", "Backspace", "Tab", "Space", "-", "=", "[", "]", "\\", "#", ";", "'", "`", ",", ".", "/"];
+            names[(hid - 0x28) as usize].into()
+        }
+        0x46..=0x52 => {
+            let names = [
+                "Print Screen", "Scroll Lock", "Pause", "Insert", "Home", "Page Up", "Delete", "End", "Page Down", "Right", "Left",
+                "Down", "Up",
+            ];
+            names[(hid - 0x46) as usize].into()
+        }
         _ => format!("key {hid:#04x}"),
     }
 }
@@ -111,6 +121,12 @@ pub mod pointer;
 mod remote_cursor;
 pub mod video;
 mod viewer_event;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod raster;
+/// What the Settings window ([`window`]) is made with.
+#[cfg(target_os = "linux")]
+pub use egui;
 
 #[cfg(any(target_os = "linux", test))]
 mod avcodec;
@@ -146,7 +162,7 @@ pub use windows::{Injector, capture, clipboard, dialog, screen, system_proxy, ui
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{Injector, capture, clipboard, cursor::CursorSource, dialog, indicator, presence, qr, system_proxy, text_focus::ClickWatch, ui, updater, viewer};
+pub use linux::{Injector, capture, clipboard, cursor::CursorSource, dialog, indicator, presence, qr, system_proxy, text_focus::ClickWatch, ui, updater, viewer, window};
 #[cfg(all(target_os = "linux", feature = "h264"))]
 pub use linux::screen;
 #[cfg(all(target_os = "linux", not(feature = "h264")))]
